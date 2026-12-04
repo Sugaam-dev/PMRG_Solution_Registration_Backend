@@ -1,0 +1,990 @@
+openapi: 3.1.0
+info:
+  title: PMRG Solution Platform API
+  version: 0.4.0
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+  description: |
+    Phase 2 OpenAPI 3.1 specification for the PMRG Solution Platform Go backend.
+    Documents implemented Phase 1 probes and Phase 2 identity, authentication, RBAC,
+    MFA, consent, and privacy endpoints.
+    Note: Live Supabase Auth & MFA endpoints are verified locally via contract tests
+    and local_test provider; hosted Supabase verification remains pending.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local Go API server
+paths:
+  /health:
+    get:
+      summary: Liveness probe
+      description: Returns HTTP 200 when the HTTP server process is operational.
+      operationId: getHealth
+      security: []
+      tags: [System]
+      responses:
+        "200":
+          description: Operational
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /ready:
+    get:
+      summary: Readiness probe
+      description: Verifies PostgreSQL pool connectivity and foundation schema readiness.
+      operationId: getReady
+      security: []
+      tags: [System]
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReadinessResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+        "503":
+          description: Unavailable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReadinessResponse" }
+  /api/v1/health:
+    get:
+      summary: Versioned liveness probe
+      operationId: getV1Health
+      security: []
+      tags: [System]
+      responses:
+        "200":
+          description: Operational
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HealthResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/ready:
+    get:
+      summary: Versioned readiness probe
+      operationId: getV1Ready
+      security: []
+      tags: [System]
+      responses:
+        "200":
+          description: Ready
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReadinessResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+        "503":
+          description: Unavailable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReadinessResponse" }
+  /api/v1/auth/login:
+    post:
+      summary: Authenticate with personal or company email
+      description: Resolves email alias server-side and sets HttpOnly session cookies + CSRF cookie.
+      operationId: authLogin
+      security: []
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, minLength: 1 }
+      responses:
+        "200":
+          description: Authenticated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthLoginResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/auth/refresh:
+    post:
+      summary: Refresh session cookies
+      operationId: authRefresh
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      tags: [Auth]
+      responses:
+        "200":
+          description: Session refreshed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [aal, expires_in]
+                properties:
+                  aal: { type: string, enum: [aal1, aal2] }
+                  expires_in: { type: integer }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/auth/logout:
+    post:
+      summary: Logout and revoke session
+      operationId: authLogout
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      tags: [Auth]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                all_sessions: { type: boolean }
+      responses:
+        "200":
+          description: Logged out
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [logged_out]
+                properties:
+                  logged_out: { type: boolean }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/auth/me:
+    get:
+      summary: Get current authenticated identity
+      operationId: authMe
+      security: [{ cookieAuth: [] }]
+      tags: [Auth]
+      responses:
+        "200":
+          description: Current user
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthMeResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/auth/verify-email:
+    post:
+      summary: Verify email OTP/token
+      operationId: authVerifyEmail
+      security: []
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, token]
+              properties:
+                email: { type: string, format: email }
+                token: { type: string }
+                type: { type: string, enum: [signup, otp] }
+      responses:
+        "200":
+          description: Verified
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [verified, user]
+                properties:
+                  verified: { type: boolean }
+                  user: { $ref: "#/components/schemas/UserSummary" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/auth/resend-verification:
+    post:
+      summary: Resend email verification (anti-enumeration)
+      operationId: authResendVerification
+      security: []
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessageResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/auth/forgot-password:
+    post:
+      summary: Request password recovery (anti-enumeration)
+      operationId: authForgotPassword
+      security: []
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessageResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/auth/reset-password:
+    post:
+      summary: Reset password for authenticated session
+      operationId: authResetPassword
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [new_password]
+              properties:
+                new_password: { type: string, minLength: 8 }
+      responses:
+        "200":
+          description: Password reset
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reset]
+                properties:
+                  reset: { type: boolean }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/auth/mfa/enroll:
+    post:
+      summary: Enroll TOTP MFA factor (mentor/hr/admin)
+      operationId: authEnrollMFA
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                friendly_name: { type: string }
+      responses:
+        "200":
+          description: MFA enrollment details
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [factor_id, qr_code, secret, uri]
+                properties:
+                  factor_id: { type: string }
+                  qr_code: { type: string }
+                  secret: { type: string }
+                  uri: { type: string }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/auth/mfa/verify:
+    post:
+      summary: Verify TOTP MFA challenge and upgrade session to aal2
+      operationId: authVerifyMFA
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      tags: [Auth]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [factor_id, code]
+              properties:
+                factor_id: { type: string }
+                code: { type: string }
+      responses:
+        "200":
+          description: Verified
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [aal]
+                properties:
+                  aal: { type: string, enum: [aal2] }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/privacy/consents:
+    get:
+      summary: List own consent records
+      operationId: listConsents
+      security: [{ cookieAuth: [] }]
+      tags: [Privacy]
+      responses:
+        "200":
+          description: Consent history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { type: object, additionalProperties: true } }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+    post:
+      summary: Record append-only consent decision
+      operationId: recordConsent
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      tags: [Privacy]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [consent_type, policy_version, granted]
+              properties:
+                consent_type: { type: string, enum: [programme_terms, privacy_policy, marketing_newsletter, cookie_analytics, parental_consent] }
+                policy_version: { type: string }
+                granted: { type: boolean }
+      responses:
+        "201":
+          description: Consent recorded
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/privacy/requests:
+    get:
+      summary: List own DPDP privacy requests
+      operationId: listPrivacyRequests
+      security: [{ cookieAuth: [] }]
+      tags: [Privacy]
+      responses:
+        "200":
+          description: Privacy requests
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { type: object, additionalProperties: true } }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+    post:
+      summary: Submit DPDP privacy request
+      operationId: createPrivacyRequest
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      tags: [Privacy]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [request_type, details]
+              properties:
+                request_type: { type: string, enum: [access, correction, erasure, withdraw_consent, grievance] }
+                details: { type: string, minLength: 5 }
+      responses:
+        "201":
+          description: Privacy request submitted
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/users/{userId}/roles:
+    post:
+      summary: Grant role to user (admin + aal2)
+      operationId: adminGrantRole
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      tags: [Admin]
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [student, mentor, hr, admin] }
+      responses:
+        "200":
+          description: Role granted
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/users/{userId}/roles/{role}:
+    delete:
+      summary: Revoke role from user (admin + aal2)
+      operationId: adminRevokeRole
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      tags: [Admin]
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: role
+          in: path
+          required: true
+          schema: { type: string, enum: [student, mentor, hr, admin] }
+      responses:
+        "200":
+          description: Role revoked
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/users/{userId}/status:
+    patch:
+      summary: Suspend or reactivate user (admin + aal2)
+      operationId: adminUpdateUserStatus
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      tags: [Admin]
+      parameters:
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [active, suspended] }
+      responses:
+        "200":
+          description: User status updated
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/student/payments:
+    get:
+      operationId: listOwnPayments
+      summary: List the signed-in student's payment records
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200":
+          description: Own enrolments and current payment records
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [payments]
+                properties:
+                  payments: { type: array, items: { $ref: "#/components/schemas/PaymentView" } }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/student/payments/{enrollment}:
+    parameters: [{ $ref: "#/components/parameters/PaymentEnrollment" }]
+    get:
+      operationId: getOwnPayment
+      summary: Read owned eligibility, obligation, order, attempts, receipts and refunds
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/PaymentViewResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/student/payments/{enrollment}/checkout:
+    parameters: [{ $ref: "#/components/parameters/PaymentEnrollment" }]
+    post:
+      operationId: checkoutOwnPayment
+      summary: Create or resume the same payable order
+      description: Uses the immutable full INR amount from the owned obligation and reconciles an existing provider order before reuse.
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      responses:
+        "200":
+          description: Payable checkout with a session identifier only when Cashfree is active
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [order_id, provider]
+                properties:
+                  order_id: { type: string, format: uuid }
+                  provider: { type: string, enum: [local_mock, cashfree_sandbox, cashfree_production] }
+                  payment_session_id: { type: string }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+        "503": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/student/payments/{enrollment}/reconcile:
+    parameters: [{ $ref: "#/components/parameters/PaymentEnrollment" }]
+    post:
+      operationId: reconcileOwnPayment
+      summary: Retrieve provider evidence for an owned order
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReconcilePayment" }
+      responses:
+        "200": { $ref: "#/components/responses/PaymentViewResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+        "503": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/student/payments/{enrollment}/mock-checkout:
+    parameters: [{ $ref: "#/components/parameters/PaymentEnrollment" }]
+    post:
+      operationId: simulateOwnPayment
+      summary: Deliver a synthetic provider outcome using the isolated local harness
+      security: [{ cookieAuth: [], csrfHeader: [], localPaymentControl: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [order_id, attempt_id, scenario]
+              properties:
+                order_id: { type: string, format: uuid }
+                attempt_id: { type: string, format: uuid }
+                scenario: { type: string, enum: [success, failed, pending, abandoned, success_without_webhook, wrong_amount, wrong_currency] }
+      responses:
+        "200": { $ref: "#/components/responses/PaymentViewResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/student/payments/receipts/{receipt}:
+    parameters: [{ $ref: "#/components/parameters/PaymentReceipt" }]
+    get:
+      operationId: downloadOwnPaymentReceipt
+      summary: Download an owned receipt
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/PaymentPDF" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/programmes/{programme}/payment-fees:
+    parameters:
+      - { name: programme, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      operationId: listPaymentFees
+      summary: Read programme fee history as admin with aal2
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200":
+          description: Fee versions newest first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  fees: { type: array, items: { $ref: "#/components/schemas/ProgrammePaymentFee" } }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+    put:
+      operationId: configurePaymentFee
+      summary: Append a programme fee version as admin with aal2
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [amount_paise, currency, active]
+              properties:
+                amount_paise: { type: integer, minimum: 100, maximum: 9007199254740991 }
+                currency: { const: INR }
+                active: { type: boolean }
+      responses:
+        "200":
+          description: Versioned fee
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ProgrammePaymentFee" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/payments:
+    get:
+      operationId: searchAdmissionPayments
+      summary: Search selected candidates as admin with aal2
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - { name: search, in: query, schema: { type: string, maxLength: 150 } }
+        - { name: programme, in: query, schema: { type: string, format: uuid } }
+        - { name: cohort, in: query, schema: { type: string, format: uuid } }
+        - { name: status, in: query, schema: { type: string, enum: [fee_missing, awaiting_activation, unpaid, verification_pending, review, expired, admitted] } }
+        - { name: from, in: query, description: Inclusive UTC selection date, schema: { type: string, format: date } }
+        - { name: until, in: query, description: Exclusive UTC selection date, schema: { type: string, format: date } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 1 } }
+      responses:
+        "200":
+          description: At most 50 payment rows ordered by selection date and enrolment identifier descending
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [payments, page, page_size]
+                properties:
+                  payments:
+                    type: array
+                    items:
+                      type: object
+                      required: [enrollment_id, candidate, programme, cohort, status]
+                      properties:
+                        enrollment_id: { type: string, format: uuid }
+                        candidate: { type: string }
+                        programme: { type: string }
+                        cohort: { type: string }
+                        amount_paise: { type: [integer, "null"] }
+                        status: { type: string }
+                  page: { type: integer }
+                  page_size: { const: 50 }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/payments/stats:
+    get:
+      operationId: getAdmissionPaymentStats
+      summary: Read verified collections, refunds and capacity counters as admin with aal2
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200":
+          description: PostgreSQL counts, with exact paise totals encoded as strings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [gross_paise, refunded_paise, net_paise]
+                properties:
+                  gross_paise: { type: string }
+                  refunded_paise: { type: string }
+                  net_paise: { type: string }
+                  admitted: { type: integer }
+                  confirmed: { type: integer }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/payments/exceptions:
+    get:
+      operationId: listAdmissionPaymentExceptions
+      summary: Read up to 100 open exceptions as admin with aal2
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200":
+          description: Open exceptions with merchant order and restricted evidence references
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  exceptions: { type: [array, "null"], items: { $ref: "#/components/schemas/PaymentException" } }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/payments/{enrollment}:
+    parameters: [{ $ref: "#/components/parameters/PaymentEnrollment" }]
+    get:
+      operationId: getAdminAdmissionPayment
+      summary: Read a payment record and its exceptions as admin with aal2
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/PaymentViewResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/payments/{enrollment}/activate:
+    parameters: [{ $ref: "#/components/parameters/PaymentEnrollment" }]
+    post:
+      operationId: activateAdmissionPayment
+      summary: Snapshot a fee and start the payment deadline as admin with aal2
+      description: Subsequent requests return the original obligation and deadline.
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      responses:
+        "200":
+          description: Persisted obligation
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PaymentObligation" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/payments/{enrollment}/reconcile:
+    parameters: [{ $ref: "#/components/parameters/PaymentEnrollment" }]
+    post:
+      operationId: reconcileAdmissionPayment
+      summary: Retrieve authenticated provider evidence as admin with aal2
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: "#/components/schemas/ReconcilePayment" }
+                - { required: [reason], properties: { reason: { minLength: 1 } } }
+      responses:
+        "200": { $ref: "#/components/responses/PaymentViewResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+        "503": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/payments/receipts/{receipt}:
+    parameters: [{ $ref: "#/components/parameters/PaymentReceipt" }]
+    get:
+      operationId: downloadAdminPaymentReceipt
+      summary: Download a verified receipt as admin with aal2
+      security: [{ cookieAuth: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/PaymentPDF" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/payments/{enrollment}/refunds:
+    parameters: [{ $ref: "#/components/parameters/PaymentEnrollment" }]
+    post:
+      operationId: requestAdmissionRefund
+      summary: Reserve refundable balance and record a refund request as admin with aal2
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [attempt_id, amount_paise, reason]
+              properties:
+                attempt_id: { type: string, format: uuid }
+                amount_paise: { type: integer, minimum: 1 }
+                reason: { type: string, minLength: 1, maxLength: 1000 }
+      responses:
+        "200": { $ref: "#/components/responses/PaymentRefundResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/payments/refunds/{refund}/approve:
+    parameters: [{ $ref: "#/components/parameters/PaymentRefund" }]
+    post:
+      operationId: approveAdmissionRefund
+      summary: Approve a requested refund only under the enabled local synthetic policy
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/PaymentRefundResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/payments/refunds/{refund}/execute:
+    parameters: [{ $ref: "#/components/parameters/PaymentRefund" }]
+    post:
+      operationId: executeAdmissionRefund
+      summary: Resume or stage an approved local synthetic refund with its stable identifier
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      responses:
+        "200": { $ref: "#/components/responses/PaymentAccepted" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+        "503": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/payments/refunds/{refund}/mock-outcome:
+    parameters: [{ $ref: "#/components/parameters/PaymentRefund" }]
+    post:
+      operationId: simulateAdmissionRefund
+      summary: Deliver a refund status to the protected local provider harness as admin with aal2
+      security: [{ cookieAuth: [], csrfHeader: [], localPaymentControl: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state: { enum: [PENDING, SUCCESS, FAILED] }
+      responses:
+        "200": { $ref: "#/components/responses/PaymentAccepted" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/webhooks/payments/cashfree:
+    post:
+      operationId: receiveCashfreePaymentWebhook
+      summary: Receive signed payment or refund status events
+      security: [{ cashfreeSignature: [] }]
+      parameters:
+        - { name: x-webhook-timestamp, in: header, required: true, schema: { type: string, pattern: '^[0-9]{13}$' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type, data]
+              properties:
+                type: { enum: [PAYMENT_SUCCESS_WEBHOOK, PAYMENT_FAILED_WEBHOOK, PAYMENT_USER_DROPPED_WEBHOOK, REFUND_STATUS_WEBHOOK] }
+                data: { type: object }
+      responses:
+        "200": { description: Signed event processed or already acknowledged }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+        "503": { $ref: "#/components/responses/ErrorResponse" }
+components:
+  parameters:
+    PaymentEnrollment: { name: enrollment, in: path, required: true, schema: { type: string, format: uuid } }
+    PaymentReceipt: { name: receipt, in: path, required: true, schema: { type: string, format: uuid } }
+    PaymentRefund: { name: refund, in: path, required: true, schema: { type: string, format: uuid } }
+  securitySchemes:
+    localPaymentControl: { type: apiKey, in: header, name: X-PMRG-Mock-Control }
+    cashfreeSignature: { type: apiKey, in: header, name: x-webhook-signature }
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: pmrg_access
+    csrfHeader:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+  responses:
+    PaymentViewResponse:
+      description: Authoritative payment state for the requested enrolment
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/PaymentView" }
+    PaymentRefundResponse:
+      description: Persisted refund governance record
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/PaymentRefund" }
+    PaymentPDF:
+      description: Verified payment PDF with private no-store cache policy
+      content:
+        application/pdf:
+          schema: { type: string, format: binary }
+    PaymentAccepted:
+      description: Local synthetic operation accepted
+      content:
+        application/json:
+          schema: { type: object, properties: { accepted: { const: true } } }
+    ErrorResponse:
+      description: Standard JSON error envelope
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+  schemas:
+    ProgrammePaymentFee:
+      type: object
+      required: [id, programme_id, version, amount_paise, currency, active, configured_by, configured_at]
+      properties:
+        id: { type: string, format: uuid }
+        programme_id: { type: string, format: uuid }
+        version: { type: integer, minimum: 1 }
+        amount_paise: { type: integer, minimum: 100 }
+        currency: { const: INR }
+        active: { type: boolean }
+        configured_by: { type: string, format: uuid }
+        configured_at: { type: string, format: date-time }
+    PaymentObligation:
+      type: object
+      required: [id, enrollment_id, reservation_id, fee_id, amount_paise, currency, available_at, deadline_at, duration_hours]
+      properties:
+        id: { type: string, format: uuid }
+        enrollment_id: { type: string, format: uuid }
+        reservation_id: { type: string, format: uuid }
+        fee_id: { type: string, format: uuid }
+        amount_paise: { type: integer }
+        currency: { const: INR }
+        available_at: { type: string, format: date-time }
+        deadline_at: { type: string, format: date-time }
+        duration_hours: { type: integer }
+        admission_paid_at: { type: [string, "null"], format: date-time }
+    PaymentRefund:
+      type: object
+      required: [id, attempt_id, amount_paise, state]
+      properties:
+        id: { type: string, format: uuid }
+        attempt_id: { type: string, format: uuid }
+        amount_paise: { type: integer }
+        state: { enum: [requested, approved, processing, verified, failed] }
+    PaymentException:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        order_ref: { type: string }
+        code: { type: string }
+        resolved_at: { type: [string, "null"], format: date-time }
+    PaymentView:
+      type: object
+      required: [enrollment_id, programme, cohort, selection, reservation, status, provider, attempts, refunds]
+      properties:
+        enrollment_id: { type: string, format: uuid }
+        programme: { type: string }
+        cohort: { type: string }
+        selection: { type: string }
+        reservation: { type: string }
+        status: { type: string }
+        provider: { type: string }
+        can_activate: { type: boolean }
+        obligation: { $ref: "#/components/schemas/PaymentObligation" }
+        order:
+          type: object
+          properties:
+            id: { type: string, format: uuid }
+            provider_order_id: { type: [string, "null"] }
+            state: { type: string }
+        attempts:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string, format: uuid }
+              merchant_order_id: { type: string, format: uuid }
+              provider_payment_id: { type: string }
+              amount_paise: { type: integer }
+              currency: { type: string }
+              status: { type: string }
+              completed_at: { type: [string, "null"], format: date-time }
+              receipt_id: { type: [string, "null"], format: uuid }
+        refunds: { type: array, items: { $ref: "#/components/schemas/PaymentRefund" } }
+        exceptions: { type: array, items: { $ref: "#/components/schemas/PaymentException" } }
+    ReconcilePayment:
+      type: object
+      additionalProperties: false
+      required: [order_id]
+      properties:
+        order_id: { type: string, format: uuid }
+        reason: { type: string, maxLength: 500 }
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [status, timestamp]
+      properties:
+        status: { type: string, enum: [ok] }
+        timestamp: { type: string, format: date-time }
+    ReadinessResponse:
+      type: object
+      additionalProperties: false
+      required: [status, checks, timestamp]
+      properties:
+        status: { type: string, enum: [ready, not_ready] }
+        checks:
+          type: object
+          required: [database]
+          properties:
+            database: { type: string, enum: [ok, unavailable] }
+        timestamp: { type: string, format: date-time }
+    UserSummary:
+      type: object
+      required: [id, primary_email, full_name, status]
+      properties:
+        id: { type: string, format: uuid }
+        primary_email: { type: string, format: email }
+        full_name: { type: string }
+        status: { type: string, enum: [pending_verification, active, suspended, deleted] }
+    AuthLoginResponse:
+      type: object
+      required: [user, roles, aal, mfa_required]
+      properties:
+        user: { $ref: "#/components/schemas/UserSummary" }
+        roles: { type: array, items: { type: string } }
+        aal: { type: string, enum: [aal1, aal2] }
+        mfa_required: { type: boolean }
+    AuthMeResponse:
+      type: object
+      required: [user, roles, aal, mfa_enrolled]
+      properties:
+        user: { $ref: "#/components/schemas/UserSummary" }
+        roles: { type: array, items: { type: string } }
+        aal: { type: string, enum: [aal1, aal2] }
+        mfa_enrolled: { type: boolean }
+    MessageResponse:
+      type: object
+      required: [message]
+      properties:
+        message: { type: string }
+    ErrorEnvelope:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error: { $ref: "#/components/schemas/ErrorBody" }
+    ErrorBody:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        details: { type: object, additionalProperties: true }
+        request_id: { type: string }
