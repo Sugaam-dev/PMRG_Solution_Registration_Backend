@@ -58,6 +58,8 @@ type Config struct {
 	StorageResumesBucket string
 	StorageAppealsBucket string
 	FileScanner          string
+	ClamAVAddr           string
+	ClamAVTimeout        time.Duration
 
 	// Meeting link allowlist and notification delivery.
 	AllowedMeetingHosts      []string
@@ -361,11 +363,21 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		}
 	}
 
+	clamAVAddr := getStr("CLAMAV_ADDR", "")
+	clamAVTimeout, err := parsePositiveDuration(getStr("CLAMAV_TIMEOUT", "10s"), "CLAMAV_TIMEOUT")
+	if err != nil {
+		errs = append(errs, err)
+	}
+
 	defaultStorageProvider := "local"
 	defaultFileScanner := "local_test"
 	if appEnv == "staging" || appEnv == "production" {
 		defaultStorageProvider = "supabase"
-		defaultFileScanner = "clamav"
+		if clamAVAddr != "" {
+			defaultFileScanner = "clamav"
+		} else {
+			defaultFileScanner = "pdf_guard"
+		}
 	}
 
 	storageProvider := strings.ToLower(getStr("STORAGE_PROVIDER", defaultStorageProvider))
@@ -393,9 +405,12 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		if appEnv != "local" && appEnv != "test" {
 			errs = append(errs, fmt.Errorf("FILE_SCANNER=local_test is prohibited in APP_ENV=%q", appEnv))
 		}
-	case "none", "clamav":
+	case "none", "clamav", "pdf_guard":
 	default:
-		errs = append(errs, fmt.Errorf("FILE_SCANNER must be 'local_test', 'clamav', or 'none' (got %q)", fileScanner))
+		errs = append(errs, fmt.Errorf("FILE_SCANNER must be 'local_test', 'pdf_guard', 'clamav', or 'none' (got %q)", fileScanner))
+	}
+	if fileScanner == "clamav" && clamAVAddr == "" {
+		clamAVAddr = "127.0.0.1:3310"
 	}
 
 	rawMeetingHosts := getStr("MEETING_ALLOWED_HOSTS", "meet.google.com,teams.microsoft.com,zoom.us")
@@ -465,6 +480,8 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		StorageResumesBucket:     getStr("STORAGE_RESUMES_BUCKET", "pmrg-resumes-private"),
 		StorageAppealsBucket:     getStr("STORAGE_APPEALS_BUCKET", "pmrg-appeals-private"),
 		FileScanner:              fileScanner,
+		ClamAVAddr:               clamAVAddr,
+		ClamAVTimeout:            clamAVTimeout,
 		AllowedMeetingHosts:      allowedMeetingHosts,
 		AllowPrivateMeetingHosts: allowPrivateMeetingHosts,
 		SuperadminEmail:          superadminEmail,

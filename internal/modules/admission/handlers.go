@@ -59,11 +59,11 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, ErrForbidden):
 		httpserver.WriteError(w, r, http.StatusForbidden, "FORBIDDEN", "Access denied", nil)
 	case errors.Is(err, ErrConflict):
-		httpserver.WriteError(w, r, http.StatusConflict, "CONFLICT", "Duplicate application for this cohort", nil)
+		httpserver.WriteError(w, r, http.StatusConflict, "CONFLICT", "Duplicate application for this batch", nil)
 	case errors.Is(err, ErrApplicationImmutable):
 		httpserver.WriteError(w, r, http.StatusConflict, "APPLICATION_NOT_EDITABLE", "Submitted application cannot be modified", nil)
 	case errors.Is(err, ErrProgrammeNotOpen):
-		httpserver.WriteError(w, r, http.StatusConflict, "PROGRAMME_NOT_OPEN", "Programme or cohort is not open for registration", nil)
+		httpserver.WriteError(w, r, http.StatusConflict, "PROGRAMME_NOT_OPEN", "Programme or batch is not open for registration", nil)
 	case errors.Is(err, ErrConfigIncomplete):
 		httpserver.WriteError(w, r, http.StatusUnprocessableEntity, "PROGRAMME_CONFIG_INCOMPLETE", "Programme track-selection limit is not configured", nil)
 	case errors.Is(err, ErrTrackLimitExceeded):

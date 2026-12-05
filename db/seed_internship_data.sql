@@ -30,7 +30,7 @@ BEGIN
             weekly_target_hours_min, weekly_target_hours_max
         )
         VALUES (
-            v_prog_id, 'cohort-2026-01', 'Batch 2026 - Cohort 1', 'open', true, 60,
+            v_prog_id, 'cohort-2026-01', 'Batch 2026 - Intake 1', 'open', true, 60,
             6, 400000, 1200000, '₹3–4 LPA',
             2, 60, 70, 8500,
             35, 40

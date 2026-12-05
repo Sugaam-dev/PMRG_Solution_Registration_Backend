@@ -96,8 +96,13 @@ func main() {
 	}
 
 	var scanner documents.Scanner
-	if cfg.FileScanner == "local_test" {
+	switch cfg.FileScanner {
+	case "local_test":
 		scanner = documents.LocalTestScanner{}
+	case "pdf_guard":
+		scanner = documents.PDFGuardScanner{}
+	case "clamav":
+		scanner = documents.NewClamAVScanner(cfg.ClamAVAddr, cfg.ClamAVTimeout)
 	}
 
 	programmeSvc := programme.NewService(pool, identitySvc)

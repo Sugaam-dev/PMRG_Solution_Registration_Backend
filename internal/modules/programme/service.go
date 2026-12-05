@@ -104,107 +104,176 @@ func (s *Service) GetPublicProgramme(ctx context.Context) (PublicProgrammeRespon
 	if err != nil {
 		return PublicProgrammeResponse{}, err
 	}
+	reqSummary := map[string]any{
+		"min_age_years":      18,
+		"required_documents": []string{"resume"},
+		"payment_required":   false,
+	}
+	if len(progs) == 0 {
+		return PublicProgrammeResponse{
+			Programmes:               []PublicProgrammeDTO{},
+			RegistrationRequirements: reqSummary,
+		}, nil
+	}
+
+	progIDs := make([]pgtype.UUID, len(progs))
+	for i, p := range progs {
+		progIDs[i] = p.ID
+	}
+
+	cohortsByProg := make(map[uuid.UUID][]PublicCohortDTO, len(progs))
+	firstCohortByProg := make(map[uuid.UUID]pgtype.UUID, len(progs))
+	firstCohortIDs := make([]pgtype.UUID, 0, len(progs))
+	cRows, err := s.pool.Query(ctx, `
+		SELECT id, programme_id, code, name, status, registration_open, duration_months,
+		       max_seats, reserved_seats, confirmed_seats,
+		       monthly_fee_paise, ppo_stipend_paise, indicative_ctc_label,
+		       installment2_due_month, cutoff_score, min_attendance_bps,
+		       weekly_target_hours_min, weekly_target_hours_max
+		FROM pmrg.cohorts
+		WHERE programme_id = ANY($1::uuid[])
+		  AND status = 'open'
+		  AND registration_open = true
+		ORDER BY created_at ASC`, progIDs)
+	if err != nil {
+		return PublicProgrammeResponse{}, err
+	}
+	defer cRows.Close()
+	for cRows.Next() {
+		var cID, pID pgtype.UUID
+		var dto PublicCohortDTO
+		if err := cRows.Scan(
+			&cID, &pID, &dto.Code, &dto.Name, &dto.Status, &dto.RegistrationOpen, &dto.DurationMonths,
+			&dto.MaxSeats, &dto.ReservedSeats, &dto.ConfirmedSeats,
+			&dto.MonthlyFeePaise, &dto.PPOStipendPaise, &dto.IndicativeCTCLabel,
+			&dto.Installment2DueMonth, &dto.CutoffScore, &dto.MinAttendanceBPS,
+			&dto.WeeklyTargetHoursMin, &dto.WeeklyTargetHoursMax,
+		); err != nil {
+			return PublicProgrammeResponse{}, err
+		}
+		dto.ID = uuid.UUID(cID.Bytes)
+		dto.AvailableSeats = max(int32(0), dto.MaxSeats-dto.ReservedSeats-dto.ConfirmedSeats)
+		progUUID := uuid.UUID(pID.Bytes)
+		if _, seen := firstCohortByProg[progUUID]; !seen {
+			firstCohortByProg[progUUID] = cID
+			firstCohortIDs = append(firstCohortIDs, cID)
+		}
+		cohortsByProg[progUUID] = append(cohortsByProg[progUUID], dto)
+	}
+	if err := cRows.Err(); err != nil {
+		return PublicProgrammeResponse{}, err
+	}
+
+	faqsByCohort := make(map[uuid.UUID][]PublicFAQDTO, len(firstCohortIDs))
+	if len(firstCohortIDs) > 0 {
+		fRows, err := s.pool.Query(ctx, `
+			SELECT id, cohort_id, question, answer, display_order
+			FROM pmrg.programme_faqs
+			WHERE cohort_id = ANY($1::uuid[])
+			  AND is_published = true
+			ORDER BY display_order ASC`, firstCohortIDs)
+		if err != nil {
+			return PublicProgrammeResponse{}, err
+		}
+		defer fRows.Close()
+		for fRows.Next() {
+			var fID, cID pgtype.UUID
+			var dto PublicFAQDTO
+			if err := fRows.Scan(&fID, &cID, &dto.Question, &dto.Answer, &dto.DisplayOrder); err != nil {
+				return PublicProgrammeResponse{}, err
+			}
+			dto.ID = uuid.UUID(fID.Bytes)
+			cohortUUID := uuid.UUID(cID.Bytes)
+			faqsByCohort[cohortUUID] = append(faqsByCohort[cohortUUID], dto)
+		}
+		if err := fRows.Err(); err != nil {
+			return PublicProgrammeResponse{}, err
+		}
+	}
+
+	tracksByProg := make(map[uuid.UUID][]PublicTrackDTO, len(progs))
+	tRows, err := s.pool.Query(ctx, `
+		SELECT id, programme_id, slug, badge, title, short_title, tagline, description,
+		       tools, capstone_example, accent_gradient, glow_color, display_order
+		FROM pmrg.tracks
+		WHERE programme_id = ANY($1::uuid[])
+		  AND is_active = true
+		ORDER BY display_order ASC, created_at ASC`, progIDs)
+	if err != nil {
+		return PublicProgrammeResponse{}, err
+	}
+	defer tRows.Close()
+	for tRows.Next() {
+		var tID, pID pgtype.UUID
+		var toolsRaw []byte
+		var accentGrad, glowColor pgtype.Text
+		var dto PublicTrackDTO
+		if err := tRows.Scan(
+			&tID, &pID, &dto.Slug, &dto.Badge, &dto.Title, &dto.ShortTitle, &dto.Tagline, &dto.Description,
+			&toolsRaw, &dto.CapstoneExample, &accentGrad, &glowColor, &dto.DisplayOrder,
+		); err != nil {
+			return PublicProgrammeResponse{}, err
+		}
+		_ = json.Unmarshal(toolsRaw, &dto.Tools)
+		if dto.Tools == nil {
+			dto.Tools = []string{}
+		}
+		dto.ID = uuid.UUID(tID.Bytes)
+		dto.AccentGradient = accentGrad.String
+		dto.GlowColor = glowColor.String
+		progUUID := uuid.UUID(pID.Bytes)
+		tracksByProg[progUUID] = append(tracksByProg[progUUID], dto)
+	}
+	if err := tRows.Err(); err != nil {
+		return PublicProgrammeResponse{}, err
+	}
+
+	type feeInfo struct {
+		amount   int64
+		currency string
+	}
+	feeByProg := make(map[uuid.UUID]feeInfo, len(progs))
+	feeRows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT ON (programme_id) programme_id, amount_paise, currency
+		FROM pmrg.programme_payment_fees
+		WHERE programme_id = ANY($1::uuid[]) AND active = true
+		ORDER BY programme_id, version DESC, configured_at DESC`, progIDs)
+	if err == nil {
+		defer feeRows.Close()
+		for feeRows.Next() {
+			var pID pgtype.UUID
+			var fi feeInfo
+			if err := feeRows.Scan(&pID, &fi.amount, &fi.currency); err == nil {
+				feeByProg[uuid.UUID(pID.Bytes)] = fi
+			}
+		}
+	}
+
 	out := make([]PublicProgrammeDTO, 0, len(progs))
 	for _, p := range progs {
-		cohorts, err := s.queries.ListOpenCohortsByProgramme(ctx, p.ID)
-		if err != nil {
-			return PublicProgrammeResponse{}, err
+		progUUID := uuid.UUID(p.ID.Bytes)
+		cDTOs := cohortsByProg[progUUID]
+		if cDTOs == nil {
+			cDTOs = []PublicCohortDTO{}
 		}
-		tracks, err := s.queries.ListActiveTracksByProgramme(ctx, p.ID)
-		if err != nil {
-			return PublicProgrammeResponse{}, err
+		tDTOs := tracksByProg[progUUID]
+		if tDTOs == nil {
+			tDTOs = []PublicTrackDTO{}
 		}
-
-		cDTOs := make([]PublicCohortDTO, 0, len(cohorts))
 		var faqDTOs []PublicFAQDTO
-		for i, c := range cohorts {
-			dto := PublicCohortDTO{
-				ID:                   uuid.UUID(c.ID.Bytes),
-				Code:                 c.Code,
-				Name:                 c.Name,
-				Status:               c.Status,
-				RegistrationOpen:     c.RegistrationOpen,
-				DurationMonths:       c.DurationMonths,
-				MaxSeats:             c.MaxSeats,
-				ReservedSeats:        c.ReservedSeats,
-				ConfirmedSeats:       c.ConfirmedSeats,
-				AvailableSeats:       max(int32(0), c.MaxSeats-c.ReservedSeats-c.ConfirmedSeats),
-				CutoffScore:          70,
-				MinAttendanceBPS:     8500,
-				WeeklyTargetHoursMin: 35,
-				WeeklyTargetHoursMax: 40,
-				Installment2DueMonth: 2,
-			}
-			_ = s.pool.QueryRow(ctx, `
-				SELECT monthly_fee_paise, ppo_stipend_paise, indicative_ctc_label,
-				       installment2_due_month, cutoff_score, min_attendance_bps,
-				       weekly_target_hours_min, weekly_target_hours_max
-				FROM pmrg.cohorts
-				WHERE id = $1`, dto.ID,
-			).Scan(
-				&dto.MonthlyFeePaise,
-				&dto.PPOStipendPaise,
-				&dto.IndicativeCTCLabel,
-				&dto.Installment2DueMonth,
-				&dto.CutoffScore,
-				&dto.MinAttendanceBPS,
-				&dto.WeeklyTargetHoursMin,
-				&dto.WeeklyTargetHoursMax,
-			)
-			cDTOs = append(cDTOs, dto)
-			if i == 0 {
-				faqs, err := s.queries.ListPublishedFAQsByCohort(ctx, c.ID)
-				if err == nil {
-					for _, f := range faqs {
-						faqDTOs = append(faqDTOs, PublicFAQDTO{
-							ID:           uuid.UUID(f.ID.Bytes),
-							Question:     f.Question,
-							Answer:       f.Answer,
-							DisplayOrder: f.DisplayOrder,
-						})
-					}
-				}
-			}
+		if firstCoh, ok := firstCohortByProg[progUUID]; ok {
+			faqDTOs = faqsByCohort[uuid.UUID(firstCoh.Bytes)]
 		}
-
-		tDTOs := make([]PublicTrackDTO, 0, len(tracks))
-		for _, t := range tracks {
-			var tools []string
-			_ = json.Unmarshal(t.Tools, &tools)
-			if tools == nil {
-				tools = []string{}
-			}
-			var accentGrad, glowColor pgtype.Text
-			_ = s.pool.QueryRow(ctx, `SELECT accent_gradient, glow_color FROM pmrg.tracks WHERE id = $1`, uuid.UUID(t.ID.Bytes)).Scan(&accentGrad, &glowColor)
-			tDTOs = append(tDTOs, PublicTrackDTO{
-				ID:              uuid.UUID(t.ID.Bytes),
-				Slug:            t.Slug,
-				Badge:           t.Badge,
-				Title:           t.Title,
-				ShortTitle:      t.ShortTitle,
-				Tagline:         t.Tagline,
-				Description:     t.Description,
-				Tools:           tools,
-				CapstoneExample: t.CapstoneExample,
-				AccentGradient:  accentGrad.String,
-				GlowColor:       glowColor.String,
-				DisplayOrder:    t.DisplayOrder,
-			})
+		if faqDTOs == nil {
+			faqDTOs = []PublicFAQDTO{}
 		}
 
 		var admissionFeePaise *int64
 		var admissionFeeCurrency string
-		var feeAmt int64
-		var feeCurr string
-		if err := s.pool.QueryRow(ctx, `
-			SELECT amount_paise, currency
-			FROM pmrg.programme_payment_fees
-			WHERE programme_id = $1 AND active = true
-			ORDER BY version DESC, configured_at DESC
-			LIMIT 1`, uuid.UUID(p.ID.Bytes),
-		).Scan(&feeAmt, &feeCurr); err == nil {
-			admissionFeePaise = &feeAmt
-			admissionFeeCurrency = feeCurr
+		if fi, ok := feeByProg[progUUID]; ok {
+			amt := fi.amount
+			admissionFeePaise = &amt
+			admissionFeeCurrency = fi.currency
 		}
 
 		var maxTracks *int32
@@ -213,12 +282,8 @@ func (s *Service) GetPublicProgramme(ctx context.Context) (PublicProgrammeRespon
 			maxTracks = &v
 		}
 
-		if faqDTOs == nil {
-			faqDTOs = []PublicFAQDTO{}
-		}
-
 		out = append(out, PublicProgrammeDTO{
-			ID:                   uuid.UUID(p.ID.Bytes),
+			ID:                   progUUID,
 			Code:                 p.Code,
 			Name:                 p.Name,
 			Description:          p.Description,
@@ -232,12 +297,8 @@ func (s *Service) GetPublicProgramme(ctx context.Context) (PublicProgrammeRespon
 	}
 
 	return PublicProgrammeResponse{
-		Programmes: out,
-		RegistrationRequirements: map[string]any{
-			"min_age_years":      18,
-			"required_documents": []string{"resume"},
-			"payment_required":   false,
-		},
+		Programmes:               out,
+		RegistrationRequirements: reqSummary,
 	}, nil
 }
 

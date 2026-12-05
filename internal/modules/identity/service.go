@@ -74,6 +74,7 @@ type Service struct {
 	verifier *auth.JWTVerifier
 	cfg      config.Config
 	logger   *slog.Logger
+	emailMFA *emailMFAStore
 }
 
 // NewService constructs the identity Service.
@@ -85,6 +86,7 @@ func NewService(pool *pgxpool.Pool, provider auth.Provider, cfg config.Config, l
 		verifier: auth.NewJWTVerifier(cfg.AuthIssuer, cfg.AuthAudience, provider.KeyFunc()),
 		cfg:      cfg,
 		logger:   logger,
+		emailMFA: newEmailMFAStore(),
 	}
 }
 
@@ -349,7 +351,13 @@ func (s *Service) ResetPassword(ctx context.Context, actor AuthenticatedUser, ac
 }
 
 func (s *Service) EnrollMFA(ctx context.Context, actor AuthenticatedUser, accessToken, friendlyName, clientIP, userAgent, reqID string) (auth.MFAEnrollment, error) {
-	enrollment, err := s.provider.EnrollMFA(ctx, accessToken, friendlyName)
+	var enrollment auth.MFAEnrollment
+	var err error
+	if s.localRegistrationEmail() {
+		enrollment, err = s.enrollEmailMFA(ctx, actor)
+	} else {
+		enrollment, err = s.provider.EnrollMFA(ctx, accessToken, friendlyName)
+	}
 	if err != nil {
 		return auth.MFAEnrollment{}, err
 	}
@@ -359,7 +367,13 @@ func (s *Service) EnrollMFA(ctx context.Context, actor AuthenticatedUser, access
 }
 
 func (s *Service) VerifyMFA(ctx context.Context, accessToken, factorID, code, clientIP, userAgent, reqID string) (LoginResult, error) {
-	tokens, err := s.provider.VerifyMFA(ctx, accessToken, factorID, code)
+	var tokens auth.SessionTokens
+	var err error
+	if strings.HasPrefix(factorID, "email_") {
+		tokens, err = s.verifyEmailMFA(ctx, accessToken, factorID, code)
+	} else {
+		tokens, err = s.provider.VerifyMFA(ctx, accessToken, factorID, code)
+	}
 	if err != nil {
 		return LoginResult{}, err
 	}

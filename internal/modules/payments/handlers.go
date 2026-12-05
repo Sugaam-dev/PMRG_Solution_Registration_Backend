@@ -311,10 +311,43 @@ func (s *Service) adminList(r *http.Request, _ actor) (any, error) {
 	}
 	p.PageOffset = int32((page - 1) * 50)
 	rows, err := s.q.ListPaymentEnrollments(r.Context(), p)
+	if err != nil {
+		return nil, err
+	}
 	if rows == nil {
 		rows = []db.ListPaymentEnrollmentsRow{}
 	}
-	return map[string]any{"payments": rows, "page": page, "page_size": 50}, err
+	var total int64
+	if err := s.pool.QueryRow(r.Context(), `
+		WITH filtered AS (
+		SELECT CASE WHEN b.admission_paid_at IS NOT NULL THEN 'admitted'
+		            WHEN EXISTS (SELECT 1 FROM pmrg.payment_orders o JOIN pmrg.payment_attempts a ON a.order_id=o.id
+		                         WHERE o.obligation_id=b.id AND a.status='SUCCESS') THEN 'review'
+		            WHEN b.deadline_at <= now() THEN 'expired'
+		            WHEN EXISTS (SELECT 1 FROM pmrg.payment_orders o WHERE o.obligation_id=b.id AND
+		                (o.state IN ('creating','review') OR EXISTS (SELECT 1 FROM pmrg.payment_attempts a
+		                 WHERE a.order_id=o.id AND a.status='PENDING'))) THEN 'verification_pending'
+		            WHEN b.id IS NOT NULL THEN 'unpaid'
+		            WHEN coalesce(f.active, false) = false THEN 'fee_missing'
+		            ELSE 'awaiting_activation' END::text AS status
+		FROM pmrg.selection_decisions d JOIN pmrg.enrollments e ON e.id = d.enrollment_id
+		JOIN pmrg.student_profiles sp ON sp.id = e.student_id JOIN pmrg.app_users u ON u.id = sp.user_id
+		JOIN pmrg.cohorts c ON c.id = e.cohort_id JOIN pmrg.programmes p ON p.id = c.programme_id
+		LEFT JOIN pmrg.payment_obligations b ON b.enrollment_id = e.id
+		LEFT JOIN LATERAL (SELECT active FROM pmrg.programme_payment_fees WHERE programme_id = p.id ORDER BY version DESC LIMIT 1) f ON true
+		WHERE d.decision = 'selected'
+		AND ($2::uuid IS NULL OR c.programme_id = $2)
+		AND ($3::uuid IS NULL OR c.id = $3)
+		AND ($4::text = '' OR strpos(lower(u.full_name), lower($4)) > 0 OR e.id::text = $4)
+		AND ($5::timestamptz IS NULL OR d.decided_at >= $5)
+		AND ($6::timestamptz IS NULL OR d.decided_at < $6)
+		)
+		SELECT count(*) FROM filtered WHERE $1::text = '' OR status = $1`,
+		p.StatusFilter, p.Programme, p.Cohort, p.Search, p.DateFrom, p.DateUntil,
+	).Scan(&total); err != nil {
+		return nil, err
+	}
+	return map[string]any{"payments": rows, "page": page, "page_size": 50, "total": total}, nil
 }
 
 func (s *Service) stats(r *http.Request, _ actor) (any, error) {
@@ -333,8 +366,50 @@ func (s *Service) stats(r *http.Request, _ actor) (any, error) {
 }
 
 func (s *Service) exceptions(r *http.Request, _ actor) (any, error) {
-	rows, err := s.q.ListPaymentExceptions(r.Context())
-	return map[string]any{"exceptions": rows}, err
+	q := r.URL.Query()
+	page := 1
+	if raw := strings.TrimSpace(q.Get("page")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 200 {
+			return nil, errInvalid
+		}
+		page = n
+	}
+	pageSize := 50
+	if raw := strings.TrimSpace(q.Get("page_size")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 100 {
+			return nil, errInvalid
+		}
+		pageSize = n
+	}
+	var total int64
+	if err := s.pool.QueryRow(r.Context(), `SELECT count(*) FROM pmrg.payment_exceptions WHERE resolved_at IS NULL`).Scan(&total); err != nil {
+		return nil, err
+	}
+	offset := (page - 1) * pageSize
+	exRows, err := s.pool.Query(r.Context(), `
+		SELECT x.id, x.order_id, x.order_ref, x.evidence_ref, x.code, x.created_at, x.resolved_at
+		FROM pmrg.payment_exceptions x
+		WHERE resolved_at IS NULL
+		ORDER BY created_at DESC, id DESC
+		LIMIT $1 OFFSET $2`, pageSize, offset)
+	if err != nil {
+		return nil, err
+	}
+	defer exRows.Close()
+	rows := make([]db.PmrgPaymentException, 0)
+	for exRows.Next() {
+		var i db.PmrgPaymentException
+		if err := exRows.Scan(&i.ID, &i.OrderID, &i.OrderRef, &i.EvidenceRef, &i.Code, &i.CreatedAt, &i.ResolvedAt); err != nil {
+			return nil, err
+		}
+		rows = append(rows, i)
+	}
+	if err := exRows.Err(); err != nil {
+		return nil, err
+	}
+	return map[string]any{"exceptions": rows, "page": page, "page_size": pageSize, "total": total}, nil
 }
 
 func (s *Service) newRefund(r *http.Request, a actor) (any, error) {

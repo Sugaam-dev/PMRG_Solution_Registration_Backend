@@ -222,6 +222,18 @@ func (p *PostgresProvider) ConfirmRegistration(ctx context.Context, email, authS
 	return p.issueSession(ctx, subUUID, strings.ToLower(strings.TrimSpace(email)), "aal1")
 }
 
+func (p *PostgresProvider) UpgradeToAAL2(ctx context.Context, accessToken string) (SessionTokens, error) {
+	claims, err := p.verifier.Verify(accessToken)
+	if err != nil {
+		return SessionTokens{}, ErrUnauthorized
+	}
+	sub, err := uuid.Parse(claims.Subject)
+	if err != nil {
+		return SessionTokens{}, ErrUnauthorized
+	}
+	return p.issueSession(ctx, pgtype.UUID{Bytes: sub, Valid: true}, strings.ToLower(strings.TrimSpace(claims.Email)), "aal2")
+}
+
 func (p *PostgresProvider) ResendVerification(_ context.Context, _ string) error {
 	// Handled by identity service via pmrg.registration_verifications + outbox_events.
 	return nil

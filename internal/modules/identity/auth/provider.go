@@ -75,6 +75,11 @@ type RegistrationConfirmer interface {
 	ConfirmRegistration(ctx context.Context, email, authSubject string) (SessionTokens, error)
 }
 
+// AAL2Upgrader upgrades an authenticated aal1 session to aal2 after email OTP verification.
+type AAL2Upgrader interface {
+	UpgradeToAAL2(ctx context.Context, accessToken string) (SessionTokens, error)
+}
+
 // VerifiedClaims holds validated, trusted JWT claims.
 type VerifiedClaims struct {
 	Subject   string

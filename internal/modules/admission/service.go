@@ -439,10 +439,18 @@ func (s *Service) ListApplications(ctx context.Context, actor identity.Authentic
 		return nil, err
 	}
 	out := make([]ApplicationDTO, 0, len(rows))
+	enrIDs := make([]pgtype.UUID, 0, len(rows))
 	for _, r := range rows {
-		tracks, err := s.listAppTracks(ctx, r.ID)
-		if err != nil {
-			return nil, err
+		enrIDs = append(enrIDs, r.ID)
+	}
+	tracksByEnr, err := s.listAppTracksBatch(ctx, enrIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		tracks := tracksByEnr[uuid.UUID(r.ID.Bytes)]
+		if tracks == nil {
+			tracks = []ApplicationTrackDTO{}
 		}
 		var subAt *time.Time
 		if r.SubmittedAt.Valid {
@@ -482,6 +490,28 @@ func (s *Service) GetApplication(ctx context.Context, actor identity.Authenticat
 		return ApplicationDTO{}, ErrForbidden
 	}
 	return ApplicationDTO{}, ErrNotFound
+}
+
+func (s *Service) listAppTracksBatch(ctx context.Context, enrIDs []pgtype.UUID) (map[uuid.UUID][]ApplicationTrackDTO, error) {
+	tracksByEnr := make(map[uuid.UUID][]ApplicationTrackDTO, len(enrIDs))
+	if len(enrIDs) == 0 {
+		return tracksByEnr, nil
+	}
+	rows, err := s.queries.ListEnrollmentTracksByEnrollmentIDs(ctx, enrIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range rows {
+		eid := uuid.UUID(t.EnrollmentID.Bytes)
+		tracksByEnr[eid] = append(tracksByEnr[eid], ApplicationTrackDTO{
+			ID:         uuid.UUID(t.ID.Bytes),
+			Slug:       t.Slug,
+			Title:      t.Title,
+			ShortTitle: t.ShortTitle,
+			IsPrimary:  t.IsPrimary,
+		})
+	}
+	return tracksByEnr, nil
 }
 
 func (s *Service) listAppTracks(ctx context.Context, enrID pgtype.UUID) ([]ApplicationTrackDTO, error) {

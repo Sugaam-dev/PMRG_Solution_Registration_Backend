@@ -190,12 +190,12 @@ func writeEmail(w io.Writer, from, to mail.Address, message db.ClaimEmailNotific
 		return r
 	}, message.Title)
 	domain := from.Address[strings.LastIndex(from.Address, "@")+1:]
-	if _, err := fmt.Fprintf(w, "From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: <%s@%s>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n",
+	if _, err := fmt.Fprintf(w, "From: %s\r\nTo: %s\r\nSubject: %s\r\nDate: %s\r\nMessage-ID: <%s@%s>\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n",
 		from.String(), to.String(), mime.QEncoding.Encode("UTF-8", subject), time.Now().UTC().Format(time.RFC1123Z), message.ID.String(), domain); err != nil {
 		return err
 	}
 	body := quotedprintable.NewWriter(w)
-	if _, err := io.WriteString(body, message.Body); err != nil {
+	if _, err := io.WriteString(body, renderEmailHTML(message)); err != nil {
 		return err
 	}
 	return body.Close()

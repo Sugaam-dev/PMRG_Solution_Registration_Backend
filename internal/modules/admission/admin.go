@@ -296,22 +296,9 @@ func (s *Service) AdminListStudents(ctx context.Context, rawFilter AdminListStud
 			enrIDs = append(enrIDs, r.EnrollmentID)
 		}
 	}
-	tracksByEnr := make(map[uuid.UUID][]ApplicationTrackDTO)
-	if len(enrIDs) > 0 {
-		tRows, err := s.queries.ListEnrollmentTracksByEnrollmentIDs(ctx, enrIDs)
-		if err != nil {
-			return nil, err
-		}
-		for _, tr := range tRows {
-			eid := uuid.UUID(tr.EnrollmentID.Bytes)
-			tracksByEnr[eid] = append(tracksByEnr[eid], ApplicationTrackDTO{
-				ID:         uuid.UUID(tr.ID.Bytes),
-				Slug:       tr.Slug,
-				Title:      tr.Title,
-				ShortTitle: tr.ShortTitle,
-				IsPrimary:  tr.IsPrimary,
-			})
-		}
+	tracksByEnr, err := s.listAppTracksBatch(ctx, enrIDs)
+	if err != nil {
+		return nil, err
 	}
 
 	items := make([]AdminStudentListItem, 0, len(rows))
@@ -481,10 +468,18 @@ func (s *Service) AdminGetCandidateDetail(ctx context.Context, actor identity.Au
 			if err != nil {
 				return nil, err
 			}
+			enrIDs := make([]pgtype.UUID, 0, len(enrRows))
 			for _, er := range enrRows {
-				tracks, err := s.listAppTracks(ctx, er.ID)
-				if err != nil {
-					return nil, err
+				enrIDs = append(enrIDs, er.ID)
+			}
+			tracksByEnr, err := s.listAppTracksBatch(ctx, enrIDs)
+			if err != nil {
+				return nil, err
+			}
+			for _, er := range enrRows {
+				tracks := tracksByEnr[uuid.UUID(er.ID.Bytes)]
+				if tracks == nil {
+					tracks = []ApplicationTrackDTO{}
 				}
 				apps = append(apps, ApplicationDTO{
 					ID:                uuid.UUID(er.ID.Bytes),

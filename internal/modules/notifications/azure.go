@@ -162,8 +162,8 @@ func (s *azureSender) sendMail(ctx context.Context, token, recipient string, mes
 		SaveToSentItems: true,
 	}
 	payload.Message.Subject = subject
-	payload.Message.Body.ContentType = "Text"
-	payload.Message.Body.Content = message.Body
+	payload.Message.Body.ContentType = "HTML"
+	payload.Message.Body.Content = renderEmailHTML(message)
 	payload.Message.ToRecipients = make([]struct {
 		EmailAddress struct {
 			Address string `json:"address"`
