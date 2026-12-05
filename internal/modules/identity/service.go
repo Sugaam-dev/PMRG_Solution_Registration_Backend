@@ -261,6 +261,16 @@ func (s *Service) Logout(ctx context.Context, actor AuthenticatedUser, accessTok
 // VerifyEmail verifies an OTP/signup token, activates the user & email, and establishes a session.
 func (s *Service) VerifyEmail(ctx context.Context, email, token, verifyType, clientIP, userAgent, reqID string) (LoginResult, error) {
 	normEmail := strings.ToLower(strings.TrimSpace(email))
+	if s.localRegistrationEmail() {
+		if verifyType != "signup" {
+			return LoginResult{}, auth.ErrInvalidOTP
+		}
+		tokens, err := s.verifyRegistrationCode(ctx, normEmail, token)
+		if err != nil {
+			return LoginResult{}, err
+		}
+		return s.completeSession(ctx, tokens, "EMAIL_VERIFIED", clientIP, userAgent, reqID)
+	}
 	tokens, err := s.provider.VerifyEmail(ctx, normEmail, token, verifyType)
 	if err != nil {
 		return LoginResult{}, err
@@ -308,8 +318,11 @@ func (s *Service) VerifyEmail(ctx context.Context, email, token, verifyType, cli
 }
 
 func (s *Service) ResendVerification(ctx context.Context, email string) error {
-	_ = s.provider.ResendVerification(ctx, strings.ToLower(strings.TrimSpace(email)))
-	return nil
+	normEmail := strings.ToLower(strings.TrimSpace(email))
+	if s.localRegistrationEmail() {
+		return s.resendRegistrationCode(ctx, normEmail)
+	}
+	return s.provider.ResendVerification(ctx, normEmail)
 }
 
 func (s *Service) ForgotPassword(ctx context.Context, email string) error {
@@ -356,6 +369,10 @@ func (s *Service) VerifyMFA(ctx context.Context, accessToken, factorID, code, cl
 // ProvisionIdentity creates an external auth identity and local DB records atomically
 // with safe compensating deletion ONLY for newly created external identities (ARCH-03).
 func (s *Service) ProvisionIdentity(ctx context.Context, req ProvisionIdentityRequest, clientIP, userAgent, reqID string) (AuthenticatedUser, error) {
+	return s.provisionIdentity(ctx, req, clientIP, userAgent, reqID, false)
+}
+
+func (s *Service) provisionIdentity(ctx context.Context, req ProvisionIdentityRequest, clientIP, userAgent, reqID string, queueVerification bool) (AuthenticatedUser, error) {
 	normEmail := strings.ToLower(strings.TrimSpace(req.Email))
 	if normEmail == "" || len(req.Password) < 8 || len(strings.TrimSpace(req.FullName)) < 2 {
 		return AuthenticatedUser{}, ErrValidation
@@ -450,6 +467,12 @@ func (s *Service) ProvisionIdentity(ctx context.Context, req ProvisionIdentityRe
 			Column6:       clientIP,
 			UserAgent:     pgtype.Text{String: userAgent, Valid: userAgent != ""},
 		}); err != nil {
+			_ = s.provider.DeleteUser(context.Background(), provUser.AuthSubject)
+			return AuthenticatedUser{}, err
+		}
+	}
+	if queueVerification {
+		if err := queueRegistrationCode(ctx, qtx, userRow.ID); err != nil {
 			_ = s.provider.DeleteUser(context.Background(), provUser.AuthSubject)
 			return AuthenticatedUser{}, err
 		}

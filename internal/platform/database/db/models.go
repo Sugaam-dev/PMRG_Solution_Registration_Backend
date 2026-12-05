@@ -350,6 +350,15 @@ type PmrgProgrammePaymentFee struct {
 	ConfiguredAt pgtype.Timestamptz `json:"configured_at"`
 }
 
+type PmrgRegistrationVerification struct {
+	UserID         pgtype.UUID        `json:"user_id"`
+	EventID        pgtype.UUID        `json:"event_id"`
+	IssuedAt       pgtype.Timestamptz `json:"issued_at"`
+	ExpiresAt      pgtype.Timestamptz `json:"expires_at"`
+	FailedAttempts int32              `json:"failed_attempts"`
+	ConsumedAt     pgtype.Timestamptz `json:"consumed_at"`
+}
+
 type PmrgSelectionDecision struct {
 	ID              pgtype.UUID        `json:"id"`
 	EnrollmentID    pgtype.UUID        `json:"enrollment_id"`

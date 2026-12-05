@@ -79,7 +79,7 @@ func (s *Service) RegisterCandidate(ctx context.Context, req RegisterCandidateRe
 		clientIP = host
 	}
 	normEmail := strings.ToLower(strings.TrimSpace(req.Email))
-	if _, err := mail.ParseAddress(normEmail); err != nil || !strings.Contains(normEmail, "@") {
+	if address, err := mail.ParseAddress(normEmail); err != nil || address.Address != normEmail || strings.ContainsAny(normEmail, "<> \t\r\n\x00") || len(normEmail) > 254 {
 		return RegisterCandidateResult{}, ErrValidation
 	}
 	if len(strings.TrimSpace(req.FullName)) < 2 || len(req.Password) < 8 || !req.AcceptedTerms || !req.AcceptedPrivacy {
@@ -89,7 +89,7 @@ func (s *Service) RegisterCandidate(ctx context.Context, req RegisterCandidateRe
 		return RegisterCandidateResult{}, err
 	}
 
-	user, err := s.ProvisionIdentity(ctx, ProvisionIdentityRequest{
+	user, err := s.provisionIdentity(ctx, ProvisionIdentityRequest{
 		FullName:      strings.TrimSpace(req.FullName),
 		Email:         normEmail,
 		Password:      req.Password,
@@ -97,7 +97,7 @@ func (s *Service) RegisterCandidate(ctx context.Context, req RegisterCandidateRe
 		Role:          "student",
 		EmailVerified: false,
 		ConsentPolicy: "v1.0",
-	}, clientIP, userAgent, reqID)
+	}, clientIP, userAgent, reqID, s.localRegistrationEmail())
 	if err != nil {
 		var pgErr *pgconn.PgError
 		if errors.As(err, &pgErr) && pgErr.Code == "23505" {

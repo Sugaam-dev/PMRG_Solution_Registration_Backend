@@ -260,9 +260,11 @@ func handleResendVerification(svc *Service) http.HandlerFunc {
 			httpserver.WriteError(w, r, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Email is required", nil)
 			return
 		}
-		_ = svc.ResendVerification(r.Context(), req.Email)
+		if err := svc.ResendVerification(r.Context(), req.Email); err != nil {
+			svc.logger.Warn("registration_verification_resend_incomplete")
+		}
 		httpserver.WriteJSON(w, http.StatusAccepted, map[string]string{
-			"message": "If an unverified account exists for that email, a verification link has been sent.",
+			"message": "If an unverified account exists for that email, verification instructions will be sent.",
 		})
 	}
 }

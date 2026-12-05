@@ -71,9 +71,15 @@ powershell -ExecutionPolicy Bypass -File backend/scripts/migrate.ps1 version
 
 ```powershell
 Set-Location backend
-Get-Content .env | Where-Object { $_ -and $_ -notmatch '^#' } | ForEach-Object {
-    $name, $value = $_ -split '=', 2
-    [Environment]::SetEnvironmentVariable($name.Trim(), $value.Trim(), 'Process')
+foreach ($line in Get-Content -LiteralPath .env) {
+    if ($line -notmatch '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') { continue }
+    $name = $Matches[1]
+    $value = $Matches[2].Trim()
+    if ($value.Length -ge 2 -and (($value.StartsWith('"') -and $value.EndsWith('"')) -or
+        ($value.StartsWith("'") -and $value.EndsWith("'")))) {
+        $value = $value.Substring(1, $value.Length - 2)
+    }
+    [Environment]::SetEnvironmentVariable($name, $value, 'Process')
 }
 
 # Start HTTP API server
@@ -82,6 +88,45 @@ go run ./cmd/api
 # In another terminal, verify worker skeleton startup & graceful shutdown
 go run ./cmd/worker
 ```
+
+### Transactional email and registration verification
+
+`cmd/api` runs the email outbox worker. Copy the settings below into your existing, ignored `backend/.env`. Preserve its database and authentication configuration. Use a fresh PowerShell session to load the file with the commands above. For an approved external smoke test, use an isolated local database and set the recipient allowlist to the approved inbox before starting the API, since enabling SMTP also processes eligible existing outbox rows.
+
+```ini
+EMAIL_ENABLED=true
+EMAIL_PROVIDER=smtp
+SMTP_HOST=<provider SMTP hostname>
+SMTP_PORT=587
+SMTP_SECURITY=starttls
+SMTP_AUTH_METHOD=plain
+SMTP_USERNAME=<provider SMTP username>
+SMTP_PASSWORD=<provider SMTP password or app password>
+SMTP_FROM_EMAIL=<provider-authorized sender address>
+SMTP_FROM_NAME="PMRG Solution"
+SMTP_RECIPIENT_ALLOWLIST=<approved inbox address in lowercase>
+EMAIL_OTP_SECRET=<a random secret of at least 32 characters for local auth>
+```
+
+For implicit TLS use `SMTP_SECURITY=tls` and the provider's port, typically `465`. Choose `plain` or `login` according to the provider's advertised SMTP AUTH mechanism. For `xoauth2`, supply `SMTP_USERNAME` and a valid `SMTP_OAUTH_TOKEN`, and leave `SMTP_PASSWORD` empty. Supply a fresh token before expiry and restart using the new value. The service consumes externally provisioned tokens. TLS requires a trusted certificate matching the configured host. The connection, authentication, and delivery budgets default to `4s`, `6s`, and `10s` and can be shortened or adjusted up to `5s`, `8s`, and `10s` using the timeout variables in the template. `SMTP_FROM` is accepted as a fallback when `SMTP_FROM_EMAIL` is unset.
+
+- Personal Outlook.com uses `smtp-mail.outlook.com`, port `587`, STARTTLS and OAuth2. A mailbox password alone is insufficient for the documented SMTP setup. [Microsoft Outlook.com settings](https://support.microsoft.com/en-us/outlook/pop-imap-and-smtp-settings-for-outlook-com)
+- Microsoft 365 uses `smtp.office365.com`, port `587` and STARTTLS for client submission. The mailbox must be eligible for SMTP AUTH and the authenticated identity needs permission to send as the configured From address. OAuth uses an SMTP-scoped access token and mailbox/tenant authorization. [Microsoft 365 SMTP submission](https://learn.microsoft.com/en-us/exchange/mail-flow-best-practices/how-to-set-up-a-multifunction-device-or-application-to-send-email-using-microsoft-365-or-office-365) · [Microsoft SMTP OAuth](https://learn.microsoft.com/en-us/exchange/client-developer/legacy-protocols/how-to-authenticate-an-imap-pop-smtp-application-by-using-oauth)
+
+For Mailpit set `EMAIL_ENABLED=true`, `SMTP_HOST=127.0.0.1`, `SMTP_PORT=1025`, `SMTP_SECURITY=none`, `SMTP_AUTH_METHOD=none`, and `SMTP_FROM_EMAIL=noreply@pmrg.test`. Leave the username, password and OAuth token empty. Use the [local Mailpit inbox](http://127.0.0.1:8025). For compatibility, an existing local/test setup that only exports `SMTP_HOST` for Mailpit or loopback can still opt in by leaving `EMAIL_ENABLED` and `SMTP_SECURITY` unset. `APP_ENV=test` only permits local Mailpit transport.
+
+With `APP_ENV=local` and `AUTH_PROVIDER=local_test`, enabling SMTP queues a six-digit registration code in the same transaction as the account. The worker generates the email from the queued event without storing the code in PostgreSQL. Each code expires in ten minutes, allows five incorrect attempts, and is single-use. Resend can issue a replacement after 60 seconds. Keep the API running for the entire smoke test because local test credentials are in memory. To create a local smoke-test signing secret without printing it, put the value of `[Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))` into `.env` using PowerShell 7, or use an equivalent secure generator.
+
+With `AUTH_PROVIDER=supabase`, Go still sends application notifications and Supabase owns token generation, verification, resend and recovery. Supabase email requires its own Auth SMTP configuration and a compatible confirmation template. The current PMRG admin-create registration path does not queue the initial Supabase confirmation in Go. Hosted signup delivery needs separate verification. [Supabase custom SMTP](https://supabase.com/docs/guides/auth/auth-smtp) · [Supabase email templates](https://supabase.com/docs/guides/auth/auth-email-templates)
+
+#### Approved registration smoke test
+
+1. From the repository root, start the local database with `docker compose -f backend/docker-compose.yml up -d postgres`. Apply migrations with `powershell -ExecutionPolicy Bypass -File backend/scripts/migrate.ps1 up` from a fresh shell with the default local migration DSN, or supply the equivalent Docker-network DSN for your isolated database. Confirm migration `8` is applied.
+2. Set `APP_ENV=local`, `AUTH_PROVIDER=local_test`, the SMTP variables above, and the exact approved inbox in `SMTP_RECIPIENT_ALLOWLIST`. Load `backend/.env` in a fresh terminal and start `go run ./cmd/api` from `backend`. Generate a fresh random `EMAIL_OTP_SECRET` for this setup and keep it fixed during verification.
+3. With the existing frontend dependencies installed, run `npm run dev` from the repository root. Next.js forwards `/api/v1` to `http://127.0.0.1:8080` by default. Open `http://localhost:3000/register` and register a fresh test candidate with the approved inbox address. In Mailpit mode, use a synthetic address instead.
+4. Open the delivered registration message, enter its code in `/verify-email`, and confirm activation and login. Submitting the same code again should fail. Confirm inbox receipt as well as outbox `completed`, which means SMTP accepted the message.
+
+Transient SMTP replies and network timeouts retry with the existing bounded backoff. Permanent delivery or authentication replies and addresses blocked by the allowlist dead-letter. Inspect `pmrg.outbox_events.status`, `attempts` and `last_error` on the local database. For operator troubleshooting these fields hold status codes such as `smtp_auth_535` or `smtp_recipient_550`. The worker keeps a stable Message-ID across retry attempts. A lost connection after provider acceptance or a failure to record acceptance can cause a duplicate delivery.
 
 ### Verify Health & Readiness Endpoints
 

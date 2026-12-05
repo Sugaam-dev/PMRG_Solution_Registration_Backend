@@ -162,6 +162,24 @@ func (p *LocalTestProvider) ResendVerification(_ context.Context, _ string) erro
 	return p.injectedErr
 }
 
+// ConfirmRegistration follows the identity service's transactional OTP check.
+func (p *LocalTestProvider) ConfirmRegistration(email, subject string) (SessionTokens, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.injectedErr != nil {
+		return SessionTokens{}, p.injectedErr
+	}
+	u := p.usersByEmail[email]
+	if u == nil || u.Subject != subject {
+		return SessionTokens{}, ErrInvalidOTP
+	}
+	tokens, err := p.issueSessionLocked(u, "aal1")
+	if err == nil {
+		u.EmailVerified = true
+	}
+	return tokens, err
+}
+
 func (p *LocalTestProvider) ForgotPassword(_ context.Context, _ string) error {
 	p.mu.RLock()
 	defer p.mu.RUnlock()

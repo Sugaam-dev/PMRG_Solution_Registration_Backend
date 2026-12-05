@@ -3,13 +3,7 @@ package notifications
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
-	"net"
-	"net/mail"
-	"net/smtp"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,13 +13,7 @@ import (
 )
 
 func Run(ctx context.Context, pool *pgxpool.Pool, cfg config.Config, log *slog.Logger) {
-	if (cfg.AppEnv != "local" && cfg.AppEnv != "test") || cfg.AuthProvider != "local_test" ||
-		config.ValidateLocalDevSeedDatabaseURL(cfg.DatabaseURL) != nil {
-		return
-	}
-	switch cfg.SMTPHost {
-	case "127.0.0.1", "::1", "localhost", "mailpit":
-	default:
+	if !cfg.SMTP.Enabled {
 		return
 	}
 	q := db.New(pool)
@@ -36,11 +24,11 @@ func Run(ctx context.Context, pool *pgxpool.Pool, cfg config.Config, log *slog.L
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := q.ExpireLocalNotificationLeases(ctx); err != nil {
+			if err := q.ExpireEmailNotifications(ctx); err != nil {
 				log.Warn("outbox_lease_cleanup_failed")
 				continue
 			}
-			message, err := q.ClaimLocalNotification(ctx)
+			message, err := q.ClaimEmailNotification(ctx)
 			if errors.Is(err, pgx.ErrNoRows) {
 				continue
 			}
@@ -48,52 +36,23 @@ func Run(ctx context.Context, pool *pgxpool.Pool, cfg config.Config, log *slog.L
 				log.Warn("outbox_claim_failed")
 				continue
 			}
-			delivered := send(ctx, cfg, message) == nil
-			if err := q.FinishLocalNotification(ctx, db.FinishLocalNotificationParams{
-				ID: message.ID, ClaimAttempt: message.Attempts, Delivered: delivered,
-			}); err != nil || !delivered {
-				log.Warn("local_notification_delivery_incomplete", "event", message.DedupeKey, "attempt", message.Attempts)
+			failure := send(ctx, cfg.SMTP, message)
+			if ctx.Err() != nil && failure.code != "" {
+				return
+			}
+			finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			rows, err := q.FinishEmailNotification(finishCtx, db.FinishEmailNotificationParams{
+				ID: message.ID, ClaimAttempt: message.Attempts, Delivered: failure.code == "",
+				ErrorCode: failure.code, Permanent: failure.permanent,
+			})
+			cancel()
+			if err != nil || rows != 1 {
+				log.Warn("email_notification_status_write_failed", "event_id", message.ID.String(), "attempt", message.Attempts)
+			}
+			if failure.code != "" {
+				log.Warn("email_notification_delivery_failed", "event_id", message.ID.String(),
+					"attempt", message.Attempts, "reason", failure.code, "permanent", failure.permanent)
 			}
 		}
 	}
-}
-
-func send(ctx context.Context, cfg config.Config, m db.ClaimLocalNotificationRow) error {
-	from, err := mail.ParseAddress(cfg.SMTPFrom)
-	if err != nil {
-		return err
-	}
-	to, err := mail.ParseAddress(m.PrimaryEmail)
-	if err != nil {
-		return err
-	}
-	conn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", net.JoinHostPort(cfg.SMTPHost, strconv.Itoa(cfg.SMTPPort)))
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
-		return err
-	}
-	client, err := smtp.NewClient(conn, cfg.SMTPHost)
-	if err != nil {
-		return err
-	}
-	defer client.Close()
-	if err := client.Mail(from.Address); err != nil {
-		return err
-	}
-	if err := client.Rcpt(to.Address); err != nil {
-		return err
-	}
-	w, err := client.Data()
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintf(w, "From: %s\r\nTo: %s\r\nSubject: %s\r\nMessage-ID: <%s@pmrg.test>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n%s",
-		from.String(), to.String(), strings.NewReplacer("\r", " ", "\n", " ").Replace(m.Title), m.ID, m.Body)
-	if err != nil {
-		return err
-	}
-	return w.Close()
 }

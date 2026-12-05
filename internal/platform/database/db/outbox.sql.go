@@ -11,34 +11,39 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const claimLocalNotification = `-- name: ClaimLocalNotification :one
+const claimEmailNotification = `-- name: ClaimEmailNotification :one
 WITH next_event AS (
-    SELECT o.id, u.primary_email, n.title, n.body
-    FROM pmrg.outbox_events o JOIN pmrg.notifications n USING (dedupe_key)
-    JOIN pmrg.app_users u ON u.id = n.user_id
+    SELECT o.id, u.primary_email, coalesce(n.title, '')::text AS title, coalesce(n.body, '')::text AS body
+    FROM pmrg.outbox_events o
+    LEFT JOIN pmrg.notifications n USING (dedupe_key)
+    LEFT JOIN pmrg.registration_verifications v ON v.event_id = o.id
+    JOIN pmrg.app_users u ON u.id = coalesce(n.user_id, v.user_id)
     WHERE o.status IN ('pending','processing') AND o.next_attempt_at <= now() AND o.attempts < o.max_attempts
+      AND (n.id IS NOT NULL OR (v.expires_at > now() AND v.consumed_at IS NULL
+           AND v.failed_attempts < 5 AND u.status = 'pending_verification'))
     ORDER BY o.next_attempt_at, o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED
 )
 UPDATE pmrg.outbox_events o SET status = 'processing', attempts = attempts + 1,
     next_attempt_at = now() + interval '30 seconds'
-FROM next_event n WHERE o.id = n.id RETURNING o.id, o.dedupe_key, o.attempts, n.primary_email, n.title, n.body
+FROM next_event n WHERE o.id = n.id
+RETURNING o.id, o.event_type, o.attempts, n.primary_email, n.title, n.body
 `
 
-type ClaimLocalNotificationRow struct {
+type ClaimEmailNotificationRow struct {
 	ID           pgtype.UUID `json:"id"`
-	DedupeKey    string      `json:"dedupe_key"`
+	EventType    string      `json:"event_type"`
 	Attempts     int32       `json:"attempts"`
 	PrimaryEmail string      `json:"primary_email"`
 	Title        string      `json:"title"`
 	Body         string      `json:"body"`
 }
 
-func (q *Queries) ClaimLocalNotification(ctx context.Context) (ClaimLocalNotificationRow, error) {
-	row := q.db.QueryRow(ctx, claimLocalNotification)
-	var i ClaimLocalNotificationRow
+func (q *Queries) ClaimEmailNotification(ctx context.Context) (ClaimEmailNotificationRow, error) {
+	row := q.db.QueryRow(ctx, claimEmailNotification)
+	var i ClaimEmailNotificationRow
 	err := row.Scan(
 		&i.ID,
-		&i.DedupeKey,
+		&i.EventType,
 		&i.Attempts,
 		&i.PrimaryEmail,
 		&i.Title,
@@ -47,32 +52,52 @@ func (q *Queries) ClaimLocalNotification(ctx context.Context) (ClaimLocalNotific
 	return i, err
 }
 
-const expireLocalNotificationLeases = `-- name: ExpireLocalNotificationLeases :exec
-UPDATE pmrg.outbox_events SET status = 'dead_letter', last_error = 'local_smtp_lease_expired'
-WHERE status = 'processing' AND attempts >= max_attempts AND next_attempt_at <= now()
+const expireEmailNotifications = `-- name: ExpireEmailNotifications :exec
+UPDATE pmrg.outbox_events o SET status = 'dead_letter', last_error = CASE
+    WHEN o.event_type = 'registration_verification' THEN 'registration_verification_inactive'
+    ELSE 'smtp_lease_expired' END
+WHERE o.status IN ('pending', 'processing') AND o.next_attempt_at <= now()
+  AND ((o.event_type = 'registration_verification' AND NOT EXISTS (
+        SELECT 1 FROM pmrg.registration_verifications v JOIN pmrg.app_users u ON u.id = v.user_id
+        WHERE v.event_id = o.id AND v.expires_at > now() AND v.consumed_at IS NULL
+          AND v.failed_attempts < 5 AND u.status = 'pending_verification'))
+    OR (o.status = 'processing' AND o.attempts >= o.max_attempts AND (
+        o.event_type = 'registration_verification' OR EXISTS (
+            SELECT 1 FROM pmrg.notifications n WHERE n.dedupe_key = o.dedupe_key))))
 `
 
-func (q *Queries) ExpireLocalNotificationLeases(ctx context.Context) error {
-	_, err := q.db.Exec(ctx, expireLocalNotificationLeases)
+func (q *Queries) ExpireEmailNotifications(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, expireEmailNotifications)
 	return err
 }
 
-const finishLocalNotification = `-- name: FinishLocalNotification :exec
+const finishEmailNotification = `-- name: FinishEmailNotification :execrows
 UPDATE pmrg.outbox_events SET status = CASE WHEN $1::boolean THEN 'completed'
-    WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'pending' END,
+    WHEN $2::boolean OR attempts >= max_attempts THEN 'dead_letter' ELSE 'pending' END,
     completed_at = CASE WHEN $1 THEN now() ELSE NULL END,
-    last_error = CASE WHEN $1 THEN NULL ELSE 'local_smtp_delivery_failed' END,
+    last_error = CASE WHEN $1 THEN NULL ELSE $3::text END,
     next_attempt_at = now() + interval '5 seconds' * power(2, least(attempts, 8))
-WHERE id = $2 AND status = 'processing' AND attempts = $3
+WHERE id = $4 AND status = 'processing' AND attempts = $5
 `
 
-type FinishLocalNotificationParams struct {
+type FinishEmailNotificationParams struct {
 	Delivered    bool        `json:"delivered"`
+	Permanent    bool        `json:"permanent"`
+	ErrorCode    string      `json:"error_code"`
 	ID           pgtype.UUID `json:"id"`
 	ClaimAttempt int32       `json:"claim_attempt"`
 }
 
-func (q *Queries) FinishLocalNotification(ctx context.Context, arg FinishLocalNotificationParams) error {
-	_, err := q.db.Exec(ctx, finishLocalNotification, arg.Delivered, arg.ID, arg.ClaimAttempt)
-	return err
+func (q *Queries) FinishEmailNotification(ctx context.Context, arg FinishEmailNotificationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, finishEmailNotification,
+		arg.Delivered,
+		arg.Permanent,
+		arg.ErrorCode,
+		arg.ID,
+		arg.ClaimAttempt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

@@ -98,7 +98,11 @@ func main() {
 	readiness := httpserver.NewDBReadinessChecker(pool)
 	paymentSvc := payments.New(pool, cfg.Payment, logger)
 	go paymentSvc.Run(ctx)
-	go notifications.Run(ctx, pool, cfg, logger)
+	emailStopped := make(chan struct{})
+	go func() {
+		defer close(emailStopped)
+		notifications.Run(ctx, pool, cfg, logger)
+	}()
 	router := httpserver.NewRouter(cfg, logger, readiness, func(v1 chi.Router) {
 		identity.RegisterRoutes(v1, identitySvc)
 		programme.RegisterRoutes(v1, programmeSvc, identitySvc, cfg.CORSAllowedOrigins)
@@ -127,6 +131,7 @@ func main() {
 	case <-ctx.Done():
 		logger.Info("shutdown_signal_received")
 	}
+	stop()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
@@ -134,6 +139,11 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("http_server_shutdown_error", slog.String("error", err.Error()))
 		os.Exit(1)
+	}
+	select {
+	case <-emailStopped:
+	case <-shutdownCtx.Done():
+		logger.Warn("email_worker_shutdown_deadline")
 	}
 
 	logger.Info("api_stopped")

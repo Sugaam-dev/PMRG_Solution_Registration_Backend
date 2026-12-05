@@ -57,12 +57,10 @@ type Config struct {
 	LocalStorageDir string
 	FileScanner     string
 
-	// Sprint A3: Meeting link allowlist & local SMTP notification delivery
+	// Meeting link allowlist and notification delivery.
 	AllowedMeetingHosts      []string
 	AllowPrivateMeetingHosts bool
-	SMTPHost                 string
-	SMTPPort                 int
-	SMTPFrom                 string
+	SMTP                     SMTPConfig
 	Payment                  PaymentConfig
 }
 
@@ -101,6 +99,8 @@ func (c Config) LogValue() slog.Value {
 		slog.Bool("local_dev_seed_users", c.LocalDevSeedUsers),
 		slog.String("storage_provider", c.StorageProvider),
 		slog.String("file_scanner", c.FileScanner),
+		slog.Bool("email_enabled", c.SMTP.Enabled),
+		slog.String("smtp_security", c.SMTP.Security),
 	)
 }
 
@@ -405,15 +405,6 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	if allowPrivateMeetingHosts && appEnv != "local" && appEnv != "test" {
 		errs = append(errs, fmt.Errorf("ALLOW_PRIVATE_MEETING_HOSTS=true is prohibited in APP_ENV=%q", appEnv))
 	}
-	smtpHost := getStr("SMTP_HOST", "")
-	smtpPort, err := parseInt(getStr("SMTP_PORT", "1025"), "SMTP_PORT")
-	if err != nil {
-		errs = append(errs, err)
-	} else if smtpPort < 1 || smtpPort > 65535 {
-		errs = append(errs, fmt.Errorf("SMTP_PORT must be between 1 and 65535"))
-	}
-	smtpFrom := getStr("SMTP_FROM", "noreply@pmrg.test")
-
 	if len(errs) > 0 {
 		return Config{}, errors.Join(errs...)
 	}
@@ -458,9 +449,10 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		FileScanner:              fileScanner,
 		AllowedMeetingHosts:      allowedMeetingHosts,
 		AllowPrivateMeetingHosts: allowPrivateMeetingHosts,
-		SMTPHost:                 smtpHost,
-		SMTPPort:                 smtpPort,
-		SMTPFrom:                 smtpFrom,
+	}
+	cfg.SMTP, err = loadSMTP(cfg, getStr, lookup)
+	if err != nil {
+		return Config{}, err
 	}
 	cfg.Payment, err = loadPayments(cfg, getStr)
 	if err != nil {
