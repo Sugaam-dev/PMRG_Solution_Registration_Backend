@@ -55,6 +55,12 @@ func main() {
 			os.Exit(1)
 		}
 		authProvider = localTestProv
+	case "postgres":
+		authProvider, err = auth.NewPostgresProvider(pool, cfg.AuthIssuer, cfg.AuthAudience, cfg.CSRFSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL)
+		if err != nil {
+			logger.Error("postgres_auth_init_failed", slog.String("error", err.Error()))
+			os.Exit(1)
+		}
 	case "supabase":
 		authProvider = auth.NewSupabaseProvider(cfg.SupabaseURL, cfg.SupabaseAnonKey, cfg.SupabaseServiceRoleKey, cfg.AuthJWKSURL, cfg.AuthHTTPTimeout)
 	default:
@@ -68,6 +74,10 @@ func main() {
 			logger.Error("local_dev_seed_failed", slog.String("error", err.Error()))
 			os.Exit(1)
 		}
+	}
+	if err := identity.EnsureSuperadmin(ctx, cfg, identitySvc, logger); err != nil {
+		logger.Error("superadmin_bootstrap_failed", slog.String("error", err.Error()))
+		os.Exit(1)
 	}
 
 	var storageProv documents.StorageProvider
@@ -91,7 +101,7 @@ func main() {
 	}
 
 	programmeSvc := programme.NewService(pool, identitySvc)
-	documentsSvc := documents.NewService(pool, storageProv, scanner, identitySvc)
+	documentsSvc := documents.NewService(pool, storageProv, scanner, identitySvc).WithBuckets(cfg.StorageResumesBucket, cfg.StorageAppealsBucket)
 	admissionSvc := admission.NewService(pool, identitySvc)
 	interviewsSvc := interviews.NewService(pool, identitySvc, cfg, logger)
 

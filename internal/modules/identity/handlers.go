@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -54,6 +55,7 @@ func RegisterRoutes(v1 chi.Router, svc *Service) {
 		r.Use(csrf)
 		r.Use(RequireRoles("admin"))
 		r.Use(RequireMFA_AAL2)
+		r.Post("/users", handleCreateAdminUser(svc))
 		r.Post("/users/{userId}/roles", handleGrantRole(svc))
 		r.Delete("/users/{userId}/roles/{role}", handleRevokeRole(svc))
 		r.Patch("/users/{userId}/status", handleUpdateUserStatus(svc))
@@ -487,6 +489,54 @@ func ctxWithDefault(r *http.Request) (ctx interface {
 	Err() error
 }) {
 	return r.Context()
+}
+
+type createAdminUserRequest struct {
+	FullName string `json:"full_name"`
+	Email    string `json:"email"`
+	Password string `json:"password"`
+	Role     string `json:"role"`
+}
+
+func handleCreateAdminUser(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, _ := GetAuthenticatedUser(r.Context())
+		var req createAdminUserRequest
+		if err := decodeJSON(r, &req); err != nil {
+			httpserver.WriteError(w, r, http.StatusBadRequest, "INVALID_JSON", err.Error(), nil)
+			return
+		}
+		role := strings.ToLower(strings.TrimSpace(req.Role))
+		if role == "" {
+			role = "admin"
+		}
+		if role != "admin" && role != "hr" && role != "mentor" {
+			httpserver.WriteError(w, r, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "role must be admin, hr, or mentor", nil)
+			return
+		}
+		reqID := middleware.GetRequestID(r.Context())
+		clientIP := middleware.GetClientIP(r.Context())
+		created, err := svc.ProvisionIdentity(ctxWithDefault(r), ProvisionIdentityRequest{
+			FullName:      req.FullName,
+			Email:         req.Email,
+			Password:      req.Password,
+			Role:          role,
+			EmailVerified: true,
+		}, clientIP, r.UserAgent(), reqID)
+		if err != nil {
+			writeServiceErr(w, r, err)
+			return
+		}
+		svc.WriteAudit(ctxWithDefault(r), actor, reqID, clientIP, r.UserAgent(),
+			"ADMIN_USER_CREATED", "app_user", created.UserID.String(), map[string]any{"role": role})
+		httpserver.WriteJSON(w, http.StatusCreated, map[string]any{
+			"user_id":   created.UserID,
+			"email":     created.PrimaryEmail,
+			"full_name": created.FullName,
+			"roles":     created.Roles,
+			"status":    created.Status,
+		})
+	}
 }
 
 func writeServiceErr(w http.ResponseWriter, r *http.Request, err error) {

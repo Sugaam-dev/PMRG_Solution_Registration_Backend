@@ -163,7 +163,7 @@ func (p *LocalTestProvider) ResendVerification(_ context.Context, _ string) erro
 }
 
 // ConfirmRegistration follows the identity service's transactional OTP check.
-func (p *LocalTestProvider) ConfirmRegistration(email, subject string) (SessionTokens, error) {
+func (p *LocalTestProvider) ConfirmRegistration(_ context.Context, email, subject string) (SessionTokens, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.injectedErr != nil {

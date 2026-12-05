@@ -53,13 +53,17 @@ type Config struct {
 	LocalDevSeedUsers      bool
 
 	// Sprint A1: Private storage & file scanning
-	StorageProvider string
-	LocalStorageDir string
-	FileScanner     string
+	StorageProvider      string
+	LocalStorageDir      string
+	StorageResumesBucket string
+	StorageAppealsBucket string
+	FileScanner          string
 
 	// Meeting link allowlist and notification delivery.
 	AllowedMeetingHosts      []string
 	AllowPrivateMeetingHosts bool
+	SuperadminEmail          string
+	SuperadminPassword       string
 	SMTP                     SMTPConfig
 	Payment                  PaymentConfig
 }
@@ -233,9 +237,9 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		if appEnv != "local" && appEnv != "test" {
 			errs = append(errs, fmt.Errorf("AUTH_PROVIDER=local_test is prohibited in APP_ENV=%q", appEnv))
 		}
-	case "supabase":
+	case "supabase", "postgres":
 	default:
-		errs = append(errs, fmt.Errorf("AUTH_PROVIDER must be 'local_test' or 'supabase' (got %q)", authProvider))
+		errs = append(errs, fmt.Errorf("AUTH_PROVIDER must be 'local_test', 'postgres', or 'supabase' (got %q)", authProvider))
 	}
 
 	supabaseURL := strings.TrimRight(getStr("SUPABASE_URL", ""), "/")
@@ -276,7 +280,11 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		}
 	} else {
 		if authIssuer == "" {
-			authIssuer = "pmrg-local-test-auth"
+			if authProvider == "postgres" {
+				authIssuer = "pmrg-postgres-auth"
+			} else {
+				authIssuer = "pmrg-local-test-auth"
+			}
 		}
 		if authAudience == "" {
 			authAudience = "authenticated"
@@ -409,6 +417,14 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, errors.Join(errs...)
 	}
 
+	superadminEmail := strings.ToLower(strings.TrimSpace(getStr("SUPERADMIN_EMAIL", "")))
+	superadminPassword, _ := lookup("SUPERADMIN_PASSWORD")
+	if superadminEmail != "" || superadminPassword != "" {
+		if superadminEmail == "" || len(superadminPassword) < 8 {
+			errs = append(errs, errors.New("SUPERADMIN_EMAIL and SUPERADMIN_PASSWORD (min 8 chars) must both be set when configuring a superadmin"))
+		}
+	}
+
 	cfg := Config{
 		AppEnv:                   appEnv,
 		HTTPHost:                 httpHost,
@@ -446,9 +462,13 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		LocalDevSeedUsers:        localDevSeedUsers,
 		StorageProvider:          storageProvider,
 		LocalStorageDir:          localStorageDir,
+		StorageResumesBucket:     getStr("STORAGE_RESUMES_BUCKET", "pmrg-resumes-private"),
+		StorageAppealsBucket:     getStr("STORAGE_APPEALS_BUCKET", "pmrg-appeals-private"),
 		FileScanner:              fileScanner,
 		AllowedMeetingHosts:      allowedMeetingHosts,
 		AllowPrivateMeetingHosts: allowPrivateMeetingHosts,
+		SuperadminEmail:          superadminEmail,
+		SuperadminPassword:       superadminPassword,
 	}
 	cfg.SMTP, err = loadSMTP(cfg, getStr, lookup)
 	if err != nil {

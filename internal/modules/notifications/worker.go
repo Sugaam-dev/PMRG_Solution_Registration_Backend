@@ -16,6 +16,15 @@ func Run(ctx context.Context, pool *pgxpool.Pool, cfg config.Config, log *slog.L
 	if !cfg.SMTP.Enabled {
 		return
 	}
+	var deliver func(context.Context, db.ClaimEmailNotificationRow) smtpFailure
+	if cfg.SMTP.Provider == "azure" {
+		azure := newAzureSender(cfg.SMTP)
+		deliver = azure.Send
+	} else {
+		deliver = func(ctx context.Context, message db.ClaimEmailNotificationRow) smtpFailure {
+			return send(ctx, cfg.SMTP, message)
+		}
+	}
 	q := db.New(pool)
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
@@ -36,7 +45,7 @@ func Run(ctx context.Context, pool *pgxpool.Pool, cfg config.Config, log *slog.L
 				log.Warn("outbox_claim_failed")
 				continue
 			}
-			failure := send(ctx, cfg.SMTP, message)
+			failure := deliver(ctx, message)
 			if ctx.Err() != nil && failure.code != "" {
 				return
 			}

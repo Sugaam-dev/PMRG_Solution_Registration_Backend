@@ -14,7 +14,7 @@ import (
 )
 
 func (s *Service) localRegistrationEmail() bool {
-	return s.cfg.SMTP.Enabled && s.provider.Name() == "local_test"
+	return s.cfg.SMTP.Enabled && (s.provider.Name() == "local_test" || s.provider.Name() == "postgres")
 }
 
 func queueRegistrationCode(ctx context.Context, q *db.Queries, userID pgtype.UUID) error {
@@ -45,7 +45,7 @@ func (s *Service) resendRegistrationCode(ctx context.Context, email string) erro
 }
 
 func (s *Service) verifyRegistrationCode(ctx context.Context, email, token string) (auth.SessionTokens, error) {
-	provider, ok := s.provider.(*auth.LocalTestProvider)
+	provider, ok := s.provider.(auth.RegistrationConfirmer)
 	if !ok {
 		return auth.SessionTokens{}, auth.ErrProviderUnavailable
 	}
@@ -80,7 +80,7 @@ func (s *Service) verifyRegistrationCode(ctx context.Context, email, token strin
 		if _, err := q.MarkUserEmailVerified(ctx, db.MarkUserEmailVerifiedParams{UserID: user.ID, Email: email}); err != nil {
 			return err
 		}
-		tokens, err = provider.ConfirmRegistration(email, uuid.UUID(user.AuthSubject.Bytes).String())
+		tokens, err = provider.ConfirmRegistration(ctx, email, uuid.UUID(user.AuthSubject.Bytes).String())
 		return err
 	})
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && tokens.AccessToken == "") {

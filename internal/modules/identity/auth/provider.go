@@ -69,6 +69,12 @@ type Provider interface {
 	KeyFunc() jwt.Keyfunc
 }
 
+// RegistrationConfirmer is implemented by providers whose registration OTP
+// verification is driven transactionally by the identity service.
+type RegistrationConfirmer interface {
+	ConfirmRegistration(ctx context.Context, email, authSubject string) (SessionTokens, error)
+}
+
 // VerifiedClaims holds validated, trusted JWT claims.
 type VerifiedClaims struct {
 	Subject   string

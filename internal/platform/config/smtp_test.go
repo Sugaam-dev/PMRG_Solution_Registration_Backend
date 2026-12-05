@@ -84,3 +84,63 @@ func TestSMTPConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestAzureEmailConfig(t *testing.T) {
+	local := Config{AppEnv: "local", AuthProvider: "local_test",
+		DatabaseURL: "postgres://pmrg_app@127.0.0.1:5433/pmrg_dev", CSRFSecret: strings.Repeat("m", 32)}
+	stage := Config{AppEnv: "staging", AuthProvider: "supabase"}
+	testEnv := Config{AppEnv: "test", AuthProvider: "local_test"}
+	base := map[string]string{
+		"EMAIL_ENABLED":       "true",
+		"EMAIL_PROVIDER":      "AZURE",
+		"AZURE_TENANT_ID":     "af-bd29-46a-8aa-817715",
+		"AZURE_CLIENT_ID":     "ae7ff3-36c2b02",
+		"AZURE_CLIENT_SECRET": "fixture-azure-secret",
+		"MAIL_SENDER":         "sender@example.com",
+		"EMAIL_OTP_SECRET":    strings.Repeat("s", 32),
+	}
+	for _, tt := range []struct {
+		name, wantError string
+		cfg             Config
+		overrides       map[string]string
+	}{
+		{"local azure", "", local, nil},
+		{"staging azure", "", stage, map[string]string{"EMAIL_OTP_SECRET": ""}},
+		{"test env rejected", "APP_ENV=test", testEnv, nil},
+		{"missing tenant", "AZURE_TENANT_ID", stage, map[string]string{"AZURE_TENANT_ID": ""}},
+		{"bad tenant path", "AZURE_TENANT_ID", stage, map[string]string{"AZURE_TENANT_ID": "../other"}},
+		{"missing client id", "AZURE_CLIENT_ID", stage, map[string]string{"AZURE_CLIENT_ID": ""}},
+		{"missing client secret", "AZURE_CLIENT_SECRET", stage, map[string]string{"AZURE_CLIENT_SECRET": "  "}},
+		{"missing sender", "MAIL_SENDER", stage, map[string]string{"MAIL_SENDER": ""}},
+		{"missing local otp secret", "EMAIL_OTP_SECRET", local, map[string]string{"EMAIL_OTP_SECRET": ""}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := maps.Clone(base)
+			maps.Copy(env, tt.overrides)
+			lookup := func(key string) (string, bool) { v, ok := env[key]; return v, ok }
+			get := func(key, fallback string) string {
+				if value, ok := lookup(key); ok {
+					return strings.TrimSpace(value)
+				}
+				return fallback
+			}
+			cfg, err := loadSMTP(tt.cfg, get, lookup)
+			if tt.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantError) || strings.Contains(err.Error(), "fixture-azure-secret") {
+					t.Fatalf("expected error containing %q without secret leak, got: %v", tt.wantError, err)
+				}
+				return
+			}
+			if err != nil || !cfg.Enabled || cfg.Provider != "azure" || cfg.From.Address != "sender@example.com" {
+				t.Fatalf("invalid validated Azure email config: %v", err)
+			}
+			var log bytes.Buffer
+			slog.New(slog.NewJSONHandler(&log, nil)).Info("startup", "smtp", cfg, "config", Config{SMTP: cfg})
+			for _, sensitive := range []string{base["AZURE_CLIENT_SECRET"], base["AZURE_CLIENT_ID"], base["AZURE_TENANT_ID"], base["EMAIL_OTP_SECRET"]} {
+				if strings.Contains(log.String(), sensitive) {
+					t.Fatal("startup log disclosed Azure email secrets")
+				}
+			}
+		})
+	}
+}

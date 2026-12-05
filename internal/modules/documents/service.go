@@ -49,10 +49,18 @@ func (LocalTestScanner) ScanBytes(_ context.Context, data []byte) (string, strin
 }
 
 type Service struct {
-	queries *db.Queries
-	storage StorageProvider
-	scanner Scanner
-	idSvc   *identity.Service
+	queries       *db.Queries
+	storage       StorageProvider
+	scanner       Scanner
+	idSvc         *identity.Service
+	resumesBucket string
+	appealsBucket string
+}
+
+func (s *Service) WithBuckets(resumesBucket, appealsBucket string) *Service {
+	s.resumesBucket = strings.TrimSpace(resumesBucket)
+	s.appealsBucket = strings.TrimSpace(appealsBucket)
+	return s
 }
 
 func NewService(pool *pgxpool.Pool, storage StorageProvider, scanner Scanner, idSvc *identity.Service) *Service {
@@ -164,6 +172,11 @@ func (s *Service) InitiateUpload(ctx context.Context, actor identity.Authenticat
 	bucket, ext, _, err := validatePurposeAndLimits(req.Purpose, req.Filename, strings.TrimSpace(req.MimeType), req.SizeBytes)
 	if err != nil {
 		return UploadInitResponse{}, err
+	}
+	if req.Purpose == "resume" && s.resumesBucket != "" {
+		bucket = s.resumesBucket
+	} else if req.Purpose == "appeal_evidence" && s.appealsBucket != "" {
+		bucket = s.appealsBucket
 	}
 
 	safeName := filepath.Base(strings.TrimSpace(req.Filename))

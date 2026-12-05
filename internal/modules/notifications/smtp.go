@@ -57,23 +57,31 @@ func send(ctx context.Context, cfg config.SMTPConfig, message db.ClaimEmailNotif
 	return sendSMTP(ctx, cfg, message, &tls.Config{ServerName: cfg.Host, MinVersion: tls.VersionTLS12})
 }
 
-func sendSMTP(ctx context.Context, cfg config.SMTPConfig, message db.ClaimEmailNotificationRow, tlsConfig *tls.Config) smtpFailure {
+func prepareEmail(cfg config.SMTPConfig, message db.ClaimEmailNotificationRow) (mail.Address, db.ClaimEmailNotificationRow, smtpFailure) {
 	to, err := mail.ParseAddress(message.PrimaryEmail)
 	if err != nil || to.Address != message.PrimaryEmail || strings.ContainsAny(to.Address, "<> \t\r\n\x00") {
-		return smtpFailure{code: "smtp_invalid_recipient", permanent: true}
+		return mail.Address{}, message, smtpFailure{code: "smtp_invalid_recipient", permanent: true}
 	}
 	if len(cfg.RecipientAllowlist) != 0 && !slices.ContainsFunc(cfg.RecipientAllowlist, func(allowed string) bool {
 		return allowed == to.Address
 	}) {
-		return smtpFailure{code: "smtp_recipient_not_allowed", permanent: true}
+		return mail.Address{}, message, smtpFailure{code: "smtp_recipient_not_allowed", permanent: true}
 	}
 	if message.EventType == "registration_verification" {
 		if cfg.OTPSecret == "" {
-			return smtpFailure{code: "registration_verification_disabled", permanent: true}
+			return mail.Address{}, message, smtpFailure{code: "registration_verification_disabled", permanent: true}
 		}
 		message.Title = "Verify your PMRG Solution account"
 		message.Body = "Your verification code is " + RegistrationCode(cfg.OTPSecret, message.ID.Bytes) + ".\n\n" +
 			"The code is valid for 10 minutes from the time it was requested. If you did not request it, you can ignore this email."
+	}
+	return *to, message, smtpFailure{}
+}
+
+func sendSMTP(ctx context.Context, cfg config.SMTPConfig, message db.ClaimEmailNotificationRow, tlsConfig *tls.Config) smtpFailure {
+	to, message, failure := prepareEmail(cfg, message)
+	if failure.code != "" {
+		return failure
 	}
 
 	host := cfg.Host
@@ -161,7 +169,7 @@ func sendSMTP(ctx context.Context, cfg config.SMTPConfig, message db.ClaimEmailN
 	if err != nil {
 		return classifySMTPFailure("delivery", err)
 	}
-	if err := writeEmail(w, cfg.From, *to, message); err != nil {
+	if err := writeEmail(w, cfg.From, to, message); err != nil {
 		return classifySMTPFailure("delivery", err)
 	}
 	if err := w.Close(); err != nil {

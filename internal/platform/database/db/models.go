@@ -182,6 +182,27 @@ type PmrgInterviewSlot struct {
 	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
 }
 
+type PmrgLocalAuthCredential struct {
+	AuthSubject   pgtype.UUID        `json:"auth_subject"`
+	Email         string             `json:"email"`
+	PasswordHash  string             `json:"password_hash"`
+	EmailVerified bool               `json:"email_verified"`
+	MfaSecret     string             `json:"mfa_secret"`
+	MfaEnrolled   bool               `json:"mfa_enrolled"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt     pgtype.Timestamptz `json:"updated_at"`
+}
+
+type PmrgLocalAuthRefreshToken struct {
+	TokenHash   string             `json:"token_hash"`
+	AuthSubject pgtype.UUID        `json:"auth_subject"`
+	SessionID   pgtype.UUID        `json:"session_id"`
+	Aal         string             `json:"aal"`
+	ExpiresAt   pgtype.Timestamptz `json:"expires_at"`
+	RevokedAt   pgtype.Timestamptz `json:"revoked_at"`
+	CreatedAt   pgtype.Timestamptz `json:"created_at"`
+}
+
 type PmrgNotification struct {
 	ID        pgtype.UUID        `json:"id"`
 	UserID    pgtype.UUID        `json:"user_id"`
