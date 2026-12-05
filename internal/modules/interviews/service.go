@@ -190,6 +190,7 @@ type PublicSlotDTO struct {
 	Capacity        int32     `json:"capacity"`
 	BookedCount     int32     `json:"booked_count"`
 	AvailableSeats  int32     `json:"available_seats"`
+	IsBooked        bool      `json:"is_booked"`
 }
 
 type BookingDTO struct {
@@ -482,7 +483,7 @@ func (s *Service) ListAvailableSlotsForCandidate(ctx context.Context, actor iden
 	}
 	var targetCohort pgtype.UUID
 	for _, a := range apps {
-		if a.ApplicationStatus == "submitted" || a.ApplicationStatus == "under_review" {
+		if a.ApplicationStatus == "draft" || a.ApplicationStatus == "submitted" || a.ApplicationStatus == "under_review" {
 			targetCohort = a.CohortID
 			break
 		}
@@ -490,27 +491,42 @@ func (s *Service) ListAvailableSlotsForCandidate(ctx context.Context, actor iden
 	if !targetCohort.Valid {
 		return nil, ErrApplicationNotSubmitted
 	}
-	rows, err := s.queries.ListPublicAvailableSlotsByCohort(ctx, targetCohort)
+	rows, err := s.pool.Query(ctx, `
+		SELECT s.id, s.day_id, d.cohort_id, d.interview_date, d.day_label,
+		       s.starts_at, s.ends_at, s.duration_minutes, s.capacity, s.booked_count, s.status
+		FROM pmrg.interview_slots s
+		JOIN pmrg.interview_days d ON d.id = s.day_id
+		WHERE d.cohort_id = $1
+		  AND d.is_active = true
+		  AND s.status IN ('open', 'booked')
+		  AND s.starts_at > now()
+		ORDER BY s.starts_at ASC`, uuid.UUID(targetCohort.Bytes))
 	if err != nil {
 		return nil, err
 	}
-	out := make([]PublicSlotDTO, 0, len(rows))
-	for _, r := range rows {
-		out = append(out, PublicSlotDTO{
-			ID:              uuid.UUID(r.ID.Bytes),
-			DayID:           uuid.UUID(r.DayID.Bytes),
-			CohortID:        uuid.UUID(r.CohortID.Bytes),
-			InterviewDate:   r.InterviewDate.Time.Format("2006-01-02"),
-			DayLabel:        r.DayLabel,
-			StartsAt:        r.StartsAt.Time,
-			EndsAt:          r.EndsAt.Time,
-			DurationMinutes: r.DurationMinutes,
-			Capacity:        r.Capacity,
-			BookedCount:     r.BookedCount,
-			AvailableSeats:  r.Capacity - r.BookedCount,
-		})
+	defer rows.Close()
+
+	out := make([]PublicSlotDTO, 0)
+	for rows.Next() {
+		var dto PublicSlotDTO
+		var ivDate pgtype.Date
+		var status string
+		if err := rows.Scan(
+			&dto.ID, &dto.DayID, &dto.CohortID, &ivDate, &dto.DayLabel,
+			&dto.StartsAt, &dto.EndsAt, &dto.DurationMinutes, &dto.Capacity, &dto.BookedCount, &status,
+		); err != nil {
+			return nil, err
+		}
+		dto.InterviewDate = ivDate.Time.Format("2006-01-02")
+		avail := dto.Capacity - dto.BookedCount
+		if avail < 0 {
+			avail = 0
+		}
+		dto.AvailableSeats = avail
+		dto.IsBooked = status != "open" || dto.BookedCount >= dto.Capacity
+		out = append(out, dto)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // --- Shared Transactional Booking (Candidate Self-Book & Admin Assign) ---
@@ -532,7 +548,7 @@ func (s *Service) CandidateBookSlot(ctx context.Context, actor identity.Authenti
 	}
 	var enrollmentID uuid.UUID
 	for _, a := range apps {
-		if a.ApplicationStatus == "submitted" || a.ApplicationStatus == "under_review" {
+		if a.ApplicationStatus == "draft" || a.ApplicationStatus == "submitted" || a.ApplicationStatus == "under_review" {
 			enrollmentID = uuid.UUID(a.ID.Bytes)
 			break
 		}
@@ -588,7 +604,7 @@ func (s *Service) bookSlotShared(
 		}
 		return BookingDTO{}, err
 	}
-	if enrollment.ApplicationStatus != "submitted" && enrollment.ApplicationStatus != "under_review" {
+	if enrollment.ApplicationStatus != "draft" && enrollment.ApplicationStatus != "submitted" && enrollment.ApplicationStatus != "under_review" {
 		return BookingDTO{}, ErrApplicationNotSubmitted
 	}
 
@@ -1245,7 +1261,7 @@ func (s *Service) GetCandidateInterviewStatus(ctx context.Context, actor identit
 	resp.CohortID = &cohID
 	resp.ApplicationStatus = &app.ApplicationStatus
 	resp.OnboardingStage = &app.OnboardingStage
-	resp.EligibleForBooking = app.ApplicationStatus == "submitted" || app.ApplicationStatus == "under_review"
+	resp.EligibleForBooking = app.ApplicationStatus == "draft" || app.ApplicationStatus == "submitted" || app.ApplicationStatus == "under_review"
 
 	history, err := s.queries.ListInterviewBookingsByEnrollmentID(ctx, app.ID)
 	if err != nil {

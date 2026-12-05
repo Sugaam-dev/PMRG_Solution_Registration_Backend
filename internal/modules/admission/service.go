@@ -49,6 +49,7 @@ func NewService(pool *pgxpool.Pool, idSvc *identity.Service) *Service {
 
 type UpsertProfileRequest struct {
 	DateOfBirth    string     `json:"date_of_birth"`
+	Phone          string     `json:"phone"`
 	College        string     `json:"college"`
 	Degree         string     `json:"degree"`
 	GraduationYear int16      `json:"graduation_year"`
@@ -72,7 +73,11 @@ func (s *Service) UpsertProfile(ctx context.Context, actor identity.Authenticate
 	college := strings.TrimSpace(req.College)
 	degree := strings.TrimSpace(req.Degree)
 	city := strings.TrimSpace(req.City)
+	phone := strings.TrimSpace(req.Phone)
 	if len(college) < 2 || len(degree) < 1 || len(city) < 2 || req.GraduationYear < 2000 || req.GraduationYear > 2100 {
+		return db.UpsertStudentProfileRow{}, ErrValidation
+	}
+	if phone != "" && (len(phone) < 7 || len(phone) > 20) {
 		return db.UpsertStudentProfileRow{}, ErrValidation
 	}
 
@@ -111,6 +116,11 @@ func (s *Service) UpsertProfile(ctx context.Context, actor identity.Authenticate
 	})
 	if err != nil {
 		return db.UpsertStudentProfileRow{}, err
+	}
+	if phone != "" {
+		_, _ = s.pool.Exec(ctx, `UPDATE pmrg.app_users SET phone = $2, date_of_birth = $3, updated_at = now() WHERE id = $1`, actor.UserID, phone, pgtype.Date{Time: dob, Valid: true})
+	} else {
+		_, _ = s.pool.Exec(ctx, `UPDATE pmrg.app_users SET date_of_birth = $2, updated_at = now() WHERE id = $1`, actor.UserID, pgtype.Date{Time: dob, Valid: true})
 	}
 	s.idSvc.WriteAudit(ctx, actor, reqID, clientIP, userAgent, "PROFILE_UPSERTED", "student_profile", uuid.UUID(row.ID.Bytes).String(), nil)
 	return row, nil
@@ -515,13 +525,27 @@ func (s *Service) GetCandidateRegistration(ctx context.Context, actor identity.A
 		return RegistrationSummaryResponse{}, err
 	}
 
+	var registeredPhone, registeredDOB string
+	var phoneVal pgtype.Text
+	var dobVal pgtype.Date
+	if err := s.pool.QueryRow(ctx, `SELECT phone, date_of_birth FROM pmrg.app_users WHERE id = $1`, actor.UserID).Scan(&phoneVal, &dobVal); err == nil {
+		if phoneVal.Valid {
+			registeredPhone = phoneVal.String
+		}
+		if dobVal.Valid {
+			registeredDOB = dobVal.Time.Format("2006-01-02")
+		}
+	}
+
 	return RegistrationSummaryResponse{
 		Candidate: map[string]any{
-			"user_id": actor.UserID,
-			"email":   actor.PrimaryEmail,
-			"name":    actor.FullName,
-			"status":  actor.Status,
-			"roles":   actor.Roles,
+			"user_id":       actor.UserID,
+			"email":         actor.PrimaryEmail,
+			"name":          actor.FullName,
+			"phone":         registeredPhone,
+			"date_of_birth": registeredDOB,
+			"status":        actor.Status,
+			"roles":         actor.Roles,
 		},
 		Profile:      profileAny,
 		Applications: apps,

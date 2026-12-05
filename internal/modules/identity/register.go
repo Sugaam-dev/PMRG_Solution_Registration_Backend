@@ -82,10 +82,12 @@ func (s *Service) RegisterCandidate(ctx context.Context, req RegisterCandidateRe
 	if address, err := mail.ParseAddress(normEmail); err != nil || address.Address != normEmail || strings.ContainsAny(normEmail, "<> \t\r\n\x00") || len(normEmail) > 254 {
 		return RegisterCandidateResult{}, ErrValidation
 	}
-	if len(strings.TrimSpace(req.FullName)) < 2 || len(req.Password) < 8 || !req.AcceptedTerms || !req.AcceptedPrivacy {
+	phone := strings.TrimSpace(req.Phone)
+	if len(strings.TrimSpace(req.FullName)) < 2 || len(req.Password) < 8 || len(phone) < 7 || len(phone) > 20 || !req.AcceptedTerms || !req.AcceptedPrivacy {
 		return RegisterCandidateResult{}, ErrValidation
 	}
-	if _, err := ParseAndValidateAdultDOB(req.DateOfBirth, time.Now().UTC()); err != nil {
+	dob, err := ParseAndValidateAdultDOB(req.DateOfBirth, time.Now().UTC())
+	if err != nil {
 		return RegisterCandidateResult{}, err
 	}
 
@@ -107,6 +109,7 @@ func (s *Service) RegisterCandidate(ctx context.Context, req RegisterCandidateRe
 	}
 
 	uid := pgtype.UUID{Bytes: user.UserID, Valid: true}
+	_, _ = s.pool.Exec(ctx, `UPDATE pmrg.app_users SET date_of_birth = $2 WHERE id = $1`, user.UserID, pgtype.Date{Time: dob, Valid: true})
 	_, _ = s.queries.InsertConsentRecord(ctx, db.InsertConsentRecordParams{
 		UserID:        uid,
 		SubjectEmail:  normEmail,

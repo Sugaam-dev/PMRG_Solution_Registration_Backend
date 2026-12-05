@@ -39,6 +39,14 @@ func RegisterRoutes(v1 chi.Router, svc *Service, idSvc *identity.Service, allowe
 		r.Post("/", handleCreateTrack(svc))
 		r.Patch("/{trackId}", handleUpdateTrack(svc))
 	})
+
+	v1.Route("/admin/faqs", func(r chi.Router) {
+		r.Use(authMW, csrf, identity.RequireRoles("admin"), identity.RequireMFA_AAL2)
+		r.Get("/", handleListFAQs(svc))
+		r.Post("/", handleCreateFAQ(svc))
+		r.Patch("/{faqId}", handleUpdateFAQ(svc))
+		r.Delete("/{faqId}", handleDeleteFAQ(svc))
+	})
 }
 
 func decodeJSON(r *http.Request, dst any) error {
