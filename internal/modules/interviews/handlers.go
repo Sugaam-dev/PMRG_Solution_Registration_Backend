@@ -88,6 +88,8 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		httpserver.WriteError(w, r, http.StatusConflict, "SLOT_CAPACITY_EXHAUSTED", "Interview slot is unavailable or already booked", nil)
 	case errors.Is(err, ErrSlotOccupied):
 		httpserver.WriteError(w, r, http.StatusConflict, "SLOT_OCCUPIED", "Occupied slot cannot be modified; use rescheduling instead", nil)
+	case errors.Is(err, ErrSlotHasHistory):
+		httpserver.WriteError(w, r, http.StatusConflict, "SLOT_HAS_HISTORY", "Slot cannot be deleted because it has an active booking or payment-linked candidate record", nil)
 	case errors.Is(err, ErrBookingExists):
 		httpserver.WriteError(w, r, http.StatusConflict, "BOOKING_ALREADY_EXISTS", "An active interview booking already exists for this application", nil)
 	case errors.Is(err, ErrInterviewerConflict):

@@ -111,6 +111,7 @@ func main() {
 	interviewsSvc := interviews.NewService(pool, identitySvc, cfg, logger)
 
 	readiness := httpserver.NewDBReadinessChecker(pool)
+	syncTracker := httpserver.NewRevisionTracker()
 	paymentSvc := payments.New(pool, cfg.Payment, logger)
 	go paymentSvc.Run(ctx)
 	emailStopped := make(chan struct{})
@@ -119,6 +120,7 @@ func main() {
 		notifications.Run(ctx, pool, cfg, logger)
 	}()
 	router := httpserver.NewRouter(cfg, logger, readiness, func(v1 chi.Router) {
+		v1.With(identity.RequireStatelessAuth(identitySvc)).Get("/sync/revision", syncTracker.ServeSyncRevision)
 		identity.RegisterRoutes(v1, identitySvc)
 		programme.RegisterRoutes(v1, programmeSvc, identitySvc, cfg.CORSAllowedOrigins)
 		documents.RegisterRoutes(v1, documentsSvc, identitySvc, cfg.CORSAllowedOrigins)
@@ -126,7 +128,7 @@ func main() {
 		interviews.RegisterRoutes(v1, interviewsSvc, identitySvc, cfg.CORSAllowedOrigins)
 		payments.RegisterRoutes(v1, paymentSvc, identitySvc, cfg.CORSAllowedOrigins)
 	})
-	srv := httpserver.NewHTTPServer(cfg, router)
+	srv := httpserver.NewHTTPServer(cfg, syncTracker.Middleware(router))
 
 	errCh := make(chan error, 1)
 	go func() {

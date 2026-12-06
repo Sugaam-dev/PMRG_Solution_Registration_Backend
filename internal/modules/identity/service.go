@@ -68,25 +68,27 @@ type ProvisionIdentityRequest struct {
 
 // Service implements Phase 2 identity, RBAC, session revocation, consent, and privacy workflows.
 type Service struct {
-	pool     *pgxpool.Pool
-	queries  *db.Queries
-	provider auth.Provider
-	verifier *auth.JWTVerifier
-	cfg      config.Config
-	logger   *slog.Logger
-	emailMFA *emailMFAStore
+	pool        *pgxpool.Pool
+	queries     *db.Queries
+	provider    auth.Provider
+	verifier    *auth.JWTVerifier
+	cfg         config.Config
+	logger      *slog.Logger
+	emailMFA    *emailMFAStore
+	revocations *revocationCache
 }
 
 // NewService constructs the identity Service.
 func NewService(pool *pgxpool.Pool, provider auth.Provider, cfg config.Config, logger *slog.Logger) *Service {
 	return &Service{
-		pool:     pool,
-		queries:  db.New(pool),
-		provider: provider,
-		verifier: auth.NewJWTVerifier(cfg.AuthIssuer, cfg.AuthAudience, provider.KeyFunc()),
-		cfg:      cfg,
-		logger:   logger,
-		emailMFA: newEmailMFAStore(),
+		pool:        pool,
+		queries:     db.New(pool),
+		provider:    provider,
+		verifier:    auth.NewJWTVerifier(cfg.AuthIssuer, cfg.AuthAudience, provider.KeyFunc()),
+		cfg:         cfg,
+		logger:      logger,
+		emailMFA:    newEmailMFAStore(),
+		revocations: newRevocationCache(),
 	}
 }
 
@@ -99,6 +101,9 @@ func (s *Service) DeleteAuthSubject(ctx context.Context, authSubject string) err
 func (s *Service) AuthenticateRequest(ctx context.Context, token string) (AuthenticatedUser, error) {
 	claims, err := s.verifier.Verify(token)
 	if err != nil {
+		return AuthenticatedUser{}, auth.ErrUnauthorized
+	}
+	if s.IsTokenRevokedInMemory(claims.Subject, claims.SessionID, claims.IssuedAt) {
 		return AuthenticatedUser{}, auth.ErrUnauthorized
 	}
 
@@ -251,14 +256,17 @@ func (s *Service) Logout(ctx context.Context, actor AuthenticatedUser, accessTok
 		if err := s.queries.BumpTokensValidAfter(ctx, uid); err != nil {
 			return err
 		}
+		s.RevokeSubjectInMemory(actor.AuthSubject.String())
 	} else if actor.SessionID != "" {
 		if err := s.queries.RevokeUserSession(ctx, actor.SessionID); err != nil {
 			return err
 		}
+		s.RevokeSessionInMemory(actor.SessionID)
 	} else {
 		if err := s.queries.BumpTokensValidAfter(ctx, uid); err != nil {
 			return err
 		}
+		s.RevokeSubjectInMemory(actor.AuthSubject.String())
 	}
 
 	s.writeAudit(ctx, &uid, strings.Join(actor.Roles, ","), reqID, clientIP, userAgent, "USER_LOGOUT", "app_user", actor.UserID.String(), map[string]any{"all_sessions": allSessions})
@@ -351,6 +359,7 @@ func (s *Service) ResetPassword(ctx context.Context, actor AuthenticatedUser, ac
 	if err := s.queries.BumpTokensValidAfter(ctx, uid); err != nil {
 		return err
 	}
+	s.RevokeSubjectInMemory(actor.AuthSubject.String())
 	s.writeAudit(ctx, &uid, strings.Join(actor.Roles, ","), reqID, clientIP, userAgent, "PASSWORD_RESET", "app_user", actor.UserID.String(), nil)
 	return nil
 }
@@ -545,6 +554,9 @@ func (s *Service) GrantRole(ctx context.Context, actor AuthenticatedUser, target
 	}
 	_ = s.queries.RevokeAllUserSessions(ctx, targetUID)
 	_ = s.queries.BumpTokensValidAfter(ctx, targetUID)
+	if uRow, uerr := s.queries.GetAppUserByID(ctx, targetUID); uerr == nil && uRow.AuthSubject.Valid {
+		s.RevokeSubjectInMemory(uuid.UUID(uRow.AuthSubject.Bytes).String())
+	}
 
 	s.writeAudit(ctx, &actorUID, strings.Join(actor.Roles, ","), reqID, clientIP, userAgent, "ROLE_GRANTED", "app_user", targetUserID.String(), map[string]any{"role": role})
 	return nil
@@ -568,6 +580,9 @@ func (s *Service) RevokeRole(ctx context.Context, actor AuthenticatedUser, targe
 	}
 	_ = s.queries.RevokeAllUserSessions(ctx, targetUID)
 	_ = s.queries.BumpTokensValidAfter(ctx, targetUID)
+	if uRow, uerr := s.queries.GetAppUserByID(ctx, targetUID); uerr == nil && uRow.AuthSubject.Valid {
+		s.RevokeSubjectInMemory(uuid.UUID(uRow.AuthSubject.Bytes).String())
+	}
 
 	actorUID := pgtype.UUID{Bytes: actor.UserID, Valid: true}
 	s.writeAudit(ctx, &actorUID, strings.Join(actor.Roles, ","), reqID, clientIP, userAgent, "ROLE_REVOKED", "app_user", targetUserID.String(), map[string]any{"role": role})
@@ -594,6 +609,10 @@ func (s *Service) UpdateUserStatus(ctx context.Context, actor AuthenticatedUser,
 	}
 	if status == "suspended" {
 		_ = s.queries.RevokeAllUserSessions(ctx, targetUID)
+		_ = s.queries.BumpTokensValidAfter(ctx, targetUID)
+		if uRow, uerr := s.queries.GetAppUserByID(ctx, targetUID); uerr == nil && uRow.AuthSubject.Valid {
+			s.RevokeSubjectInMemory(uuid.UUID(uRow.AuthSubject.Bytes).String())
+		}
 	}
 	actorUID := pgtype.UUID{Bytes: actor.UserID, Valid: true}
 	s.writeAudit(ctx, &actorUID, strings.Join(actor.Roles, ","), reqID, clientIP, userAgent, "USER_STATUS_UPDATED", "app_user", targetUserID.String(), map[string]any{"status": status})
@@ -771,6 +790,9 @@ func (s *Service) DeleteAdminStaffUser(ctx context.Context, actor AuthenticatedU
 
 	if err := tx.Commit(ctx); err != nil {
 		return err
+	}
+	if authSubject.Valid {
+		s.RevokeSubjectInMemory(uuid.UUID(authSubject.Bytes).String())
 	}
 
 	actorUID := pgtype.UUID{Bytes: actor.UserID, Valid: true}

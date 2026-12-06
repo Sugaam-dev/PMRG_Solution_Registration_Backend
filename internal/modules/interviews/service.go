@@ -49,6 +49,7 @@ var (
 	ErrCohortMismatch          = errors.New("slot does not belong to candidate cohort")
 	ErrSlotUnavailable         = errors.New("interview slot is unavailable or capacity exhausted")
 	ErrSlotOccupied            = errors.New("occupied interview slot cannot be modified; use reschedule")
+	ErrSlotHasHistory          = errors.New("interview slot is referenced by active or payment-backed records")
 	ErrBookingExists           = errors.New("active interview booking already exists for this application")
 	ErrInterviewerConflict     = errors.New("interviewer has an overlapping slot")
 	ErrInvalidTransition       = errors.New("invalid interview or selection lifecycle transition")
@@ -726,7 +727,7 @@ func (s *Service) DeleteUnbookedInterviewSlot(ctx context.Context, actor identit
 		return err
 	}
 	if slot.BookedCount > 0 {
-		return ErrValidation
+		return ErrSlotOccupied
 	}
 	var blockingCount int
 	if err := s.pool.QueryRow(ctx, `
@@ -737,16 +738,15 @@ func (s *Service) DeleteUnbookedInterviewSlot(ctx context.Context, actor identit
 		JOIN pmrg.app_users u ON u.id = sp.user_id
 		WHERE b.slot_id = $1
 		  AND (
-		    b.status <> 'cancelled'
+		    b.status NOT IN ('cancelled', 'rescheduled', 'no_show')
 		    OR u.deleted_at IS NULL
-		    OR EXISTS (SELECT 1 FROM pmrg.interview_evaluations ev WHERE ev.booking_id = b.id)
-		    OR EXISTS (SELECT 1 FROM pmrg.selection_decisions sd WHERE sd.booking_id = b.id)
+		    OR EXISTS (SELECT 1 FROM pmrg.payment_obligations po WHERE po.enrollment_id = b.enrollment_id)
 		  )
 	`, slot.ID).Scan(&blockingCount); err != nil {
 		return err
 	}
 	if blockingCount > 0 {
-		return ErrValidation
+		return ErrSlotHasHistory
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -755,18 +755,7 @@ func (s *Service) DeleteUnbookedInterviewSlot(ctx context.Context, actor identit
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM pmrg.interview_bookings b
-		USING pmrg.enrollments e, pmrg.student_profiles sp, pmrg.app_users u
-		WHERE b.slot_id = $1
-		  AND b.enrollment_id = e.id
-		  AND sp.id = e.student_id
-		  AND u.id = sp.user_id
-		  AND b.status = 'cancelled'
-		  AND u.deleted_at IS NOT NULL
-		  AND NOT EXISTS (SELECT 1 FROM pmrg.interview_evaluations ev WHERE ev.booking_id = b.id)
-		  AND NOT EXISTS (SELECT 1 FROM pmrg.selection_decisions sd WHERE sd.booking_id = b.id)
-	`, slot.ID); err != nil {
+	if err := s.purgeDeletedUserBookingsForSlots(ctx, tx, []pgtype.UUID{slot.ID}); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM pmrg.interview_slots WHERE id = $1`, slot.ID); err != nil {
@@ -826,11 +815,87 @@ func (s *Service) DeleteAllUnbookedSlots(ctx context.Context, actor identity.Aut
 	return s.cleanupUnbookedSlots(ctx, &actor, cohortID, dayID, false, clientIP, userAgent, reqID)
 }
 
+// purgeDeletedUserBookingsForSlots removes non-active bookings (and any unpaid evaluation,
+// selection decision, and released seat reservation rows referencing them) belonging to
+// soft-deleted candidates on the given unbooked slots, so those slots can be deleted cleanly.
+func (s *Service) purgeDeletedUserBookingsForSlots(ctx context.Context, tx pgx.Tx, slotIDs []pgtype.UUID) error {
+	if len(slotIDs) == 0 {
+		return nil
+	}
+	rows, err := tx.Query(ctx, `
+		SELECT b.id
+		FROM pmrg.interview_bookings b
+		JOIN pmrg.interview_slots s ON s.id = b.slot_id
+		JOIN pmrg.enrollments e ON e.id = b.enrollment_id
+		JOIN pmrg.student_profiles sp ON sp.id = e.student_id
+		JOIN pmrg.app_users u ON u.id = sp.user_id
+		WHERE b.slot_id = ANY($1::uuid[])
+		  AND s.booked_count = 0
+		  AND b.status IN ('cancelled', 'rescheduled', 'no_show')
+		  AND u.deleted_at IS NOT NULL
+		  AND NOT EXISTS (SELECT 1 FROM pmrg.payment_obligations po WHERE po.enrollment_id = b.enrollment_id)
+	`, slotIDs)
+	if err != nil {
+		return err
+	}
+	var bookingIDs []pgtype.UUID
+	for rows.Next() {
+		var bid pgtype.UUID
+		if scanErr := rows.Scan(&bid); scanErr != nil {
+			rows.Close()
+			return scanErr
+		}
+		if bid.Valid {
+			bookingIDs = append(bookingIDs, bid)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if len(bookingIDs) == 0 {
+		return nil
+	}
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM pmrg.cohort_seat_reservations csr
+		USING pmrg.selection_decisions sd
+		WHERE csr.selection_decision_id = sd.id
+		  AND (
+		    sd.booking_id = ANY($1::uuid[])
+		    OR sd.evaluation_id IN (SELECT id FROM pmrg.interview_evaluations WHERE booking_id = ANY($1::uuid[]))
+		  )
+	`, bookingIDs); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM pmrg.selection_decisions sd
+		WHERE sd.booking_id = ANY($1::uuid[])
+		   OR sd.evaluation_id IN (SELECT id FROM pmrg.interview_evaluations WHERE booking_id = ANY($1::uuid[]))
+	`, bookingIDs); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM pmrg.interview_evaluations ev
+		WHERE ev.booking_id = ANY($1::uuid[])
+	`, bookingIDs); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM pmrg.interview_bookings b
+		WHERE b.id = ANY($1::uuid[])
+	`, bookingIDs); err != nil {
+		return err
+	}
+	return nil
+}
+
 func (s *Service) cleanupUnbookedSlots(ctx context.Context, actor *identity.AuthenticatedUser, cohortID, dayID *uuid.UUID, pastOnly bool, clientIP, userAgent, reqID string) (CleanupPastSlotsResult, error) {
 	if s.pool == nil {
 		return CleanupPastSlotsResult{}, nil
 	}
-	if !pastOnly {
+	if actor != nil || !pastOnly {
 		s.reconcileOrphanedSlotState(ctx)
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -848,25 +913,37 @@ func (s *Service) cleanupUnbookedSlots(ctx context.Context, actor *identity.Auth
 		dayParam = *dayID
 	}
 
-	if !pastOnly {
-		if _, err := tx.Exec(ctx, `
-			DELETE FROM pmrg.interview_bookings b
-			USING pmrg.interview_slots s, pmrg.interview_days d, pmrg.enrollments e, pmrg.student_profiles sp, pmrg.app_users u
-			WHERE b.slot_id = s.id
-			  AND s.day_id = d.id
-			  AND b.enrollment_id = e.id
-			  AND sp.id = e.student_id
-			  AND u.id = sp.user_id
-			  AND ($1::uuid IS NULL OR d.cohort_id = $1)
-			  AND ($2::uuid IS NULL OR s.day_id = $2)
-			  AND s.booked_count = 0
-			  AND b.status = 'cancelled'
-			  AND u.deleted_at IS NOT NULL
-			  AND NOT EXISTS (SELECT 1 FROM pmrg.interview_evaluations ev WHERE ev.booking_id = b.id)
-			  AND NOT EXISTS (SELECT 1 FROM pmrg.selection_decisions sd WHERE sd.booking_id = b.id)
-		`, cohortParam, dayParam); err != nil {
-			return CleanupPastSlotsResult{}, err
+	slotRows, err := tx.Query(ctx, `
+		SELECT s.id
+		FROM pmrg.interview_slots s
+		JOIN pmrg.interview_days d ON d.id = s.day_id
+		WHERE ($1::uuid IS NULL OR d.cohort_id = $1)
+		  AND ($2::uuid IS NULL OR s.day_id = $2)
+		  AND (NOT $3::boolean OR s.ends_at < now())
+		  AND s.booked_count = 0
+	`, cohortParam, dayParam, pastOnly)
+	if err != nil {
+		return CleanupPastSlotsResult{}, err
+	}
+	var candidateSlotIDs []pgtype.UUID
+	for slotRows.Next() {
+		var sid pgtype.UUID
+		if scanErr := slotRows.Scan(&sid); scanErr != nil {
+			slotRows.Close()
+			return CleanupPastSlotsResult{}, scanErr
 		}
+		if sid.Valid {
+			candidateSlotIDs = append(candidateSlotIDs, sid)
+		}
+	}
+	if err := slotRows.Err(); err != nil {
+		slotRows.Close()
+		return CleanupPastSlotsResult{}, err
+	}
+	slotRows.Close()
+
+	if err := s.purgeDeletedUserBookingsForSlots(ctx, tx, candidateSlotIDs); err != nil {
+		return CleanupPastSlotsResult{}, err
 	}
 
 	tagSlots, err := tx.Exec(ctx, `

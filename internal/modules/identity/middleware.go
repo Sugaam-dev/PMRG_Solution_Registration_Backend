@@ -65,6 +65,25 @@ func RequireAuth(svc *Service) func(http.Handler) http.Handler {
 	}
 }
 
+// RequireStatelessAuth verifies the access JWT signature, expiration, and in-memory
+// revocation cache with zero database queries.
+func RequireStatelessAuth(svc *Service) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			token, _ := extractAccessToken(r)
+			if token == "" {
+				httpserver.WriteError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Authentication required", nil)
+				return
+			}
+			if _, ok := svc.VerifyAccessTokenFast(token); !ok {
+				httpserver.WriteError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Invalid or expired session", nil)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
 func extractAccessToken(r *http.Request) (string, bool) {
 	if c, err := r.Cookie(AccessCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
 		return strings.TrimSpace(c.Value), true

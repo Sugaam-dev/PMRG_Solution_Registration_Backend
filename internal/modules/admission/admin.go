@@ -806,34 +806,70 @@ func (s *Service) AdminDeleteCandidate(ctx context.Context, actor identity.Authe
 	enrRows.Close()
 
 	if len(enrollmentIDs) > 0 {
-		// Release any active interview slots held by this candidate (and reconcile any
-		// previously-cancelled bookings on those enrollments) so those slots become open again.
-		if _, err := tx.Exec(ctx, `
-			WITH cancelled AS (
-				UPDATE pmrg.interview_bookings
-				SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now()), updated_at = now()
-				WHERE enrollment_id = ANY($1::uuid[]) AND status IN ('confirmed', 'completed')
-				RETURNING slot_id
+		// Delete un-evaluated interview bookings for the deleted candidate so their slots become
+		// cleanly unbooked (and deletable), while preserving bookings tied to evaluations or decisions.
+		slotRows, err := tx.Query(ctx, `
+			WITH deleted AS (
+				DELETE FROM pmrg.interview_bookings b
+				WHERE b.enrollment_id = ANY($1::uuid[])
+				  AND NOT EXISTS (SELECT 1 FROM pmrg.interview_evaluations ev WHERE ev.booking_id = b.id)
+				  AND NOT EXISTS (SELECT 1 FROM pmrg.selection_decisions sd WHERE sd.booking_id = b.id)
+				RETURNING b.slot_id
 			),
-			touched_slots AS (
-				SELECT slot_id FROM cancelled
-				UNION
-				SELECT DISTINCT slot_id
-				FROM pmrg.interview_bookings
-				WHERE enrollment_id = ANY($1::uuid[]) AND status = 'cancelled'
+			cancelled AS (
+				UPDATE pmrg.interview_bookings b
+				SET status = 'cancelled', cancelled_at = COALESCE(b.cancelled_at, now()), updated_at = now()
+				WHERE b.enrollment_id = ANY($1::uuid[])
+				  AND b.status IN ('confirmed', 'completed')
+				  AND (
+				    EXISTS (SELECT 1 FROM pmrg.interview_evaluations ev WHERE ev.booking_id = b.id)
+				    OR EXISTS (SELECT 1 FROM pmrg.selection_decisions sd WHERE sd.booking_id = b.id)
+				  )
+				RETURNING b.slot_id
 			)
-			UPDATE pmrg.interview_slots s
-			SET booked_count = (
-					SELECT count(*)::int
-					FROM pmrg.interview_bookings b
-					WHERE b.slot_id = s.id AND b.status IN ('confirmed', 'completed')
-				),
-				status = CASE WHEN s.status = 'cancelled' THEN s.status ELSE 'open' END,
-				updated_at = now()
-			FROM touched_slots t
-			WHERE s.id = t.slot_id
-		`, enrollmentIDs); err != nil {
+			SELECT slot_id FROM deleted
+			UNION
+			SELECT slot_id FROM cancelled
+			UNION
+			SELECT DISTINCT slot_id
+			FROM pmrg.interview_bookings
+			WHERE enrollment_id = ANY($1::uuid[]) AND status = 'cancelled'
+		`, enrollmentIDs)
+		if err != nil {
 			return err
+		}
+		var touchedSlotIDs []pgtype.UUID
+		for slotRows.Next() {
+			var sid pgtype.UUID
+			if scanErr := slotRows.Scan(&sid); scanErr != nil {
+				slotRows.Close()
+				return scanErr
+			}
+			if sid.Valid {
+				touchedSlotIDs = append(touchedSlotIDs, sid)
+			}
+		}
+		if err := slotRows.Err(); err != nil {
+			slotRows.Close()
+			return err
+		}
+		slotRows.Close()
+
+		// Separate query so PostgreSQL's command snapshot sees the deleted/cancelled bookings above.
+		if len(touchedSlotIDs) > 0 {
+			if _, err := tx.Exec(ctx, `
+				UPDATE pmrg.interview_slots s
+				SET booked_count = (
+						SELECT count(*)::int
+						FROM pmrg.interview_bookings b
+						WHERE b.slot_id = s.id AND b.status IN ('confirmed', 'completed')
+					),
+					status = CASE WHEN s.status = 'cancelled' THEN s.status ELSE 'open' END,
+					updated_at = now()
+				WHERE s.id = ANY($1::uuid[])
+			`, touchedSlotIDs); err != nil {
+				return err
+			}
 		}
 
 		// Release any reserved/confirmed batch seats held by this candidate.
@@ -943,6 +979,9 @@ func (s *Service) AdminDeleteCandidate(ctx context.Context, actor identity.Authe
 
 	if err := tx.Commit(ctx); err != nil {
 		return err
+	}
+	if authSubject.Valid {
+		s.idSvc.RevokeSubjectInMemory(uuid.UUID(authSubject.Bytes).String())
 	}
 
 	s.idSvc.WriteAudit(ctx, actor, reqID, clientIP, userAgent, "ADMIN_CANDIDATE_DELETED", "app_user", userID.String(), map[string]any{
