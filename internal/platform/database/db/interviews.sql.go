@@ -316,7 +316,9 @@ func (q *Queries) DecrementSlotBookedCount(ctx context.Context, id pgtype.UUID) 
 
 const getActiveInterviewBookingByEnrollmentID = `-- name: GetActiveInterviewBookingByEnrollmentID :one
 SELECT b.id, b.enrollment_id, b.slot_id, b.interviewer_user_id, b.status, b.assignment_source,
-       b.meeting_provider, b.meeting_external_id, b.meeting_join_url,
+       NULLIF(COALESCE(NULLIF(b.meeting_provider, ''), s.meeting_provider), '')::text AS meeting_provider,
+       b.meeting_external_id,
+       NULLIF(COALESCE(NULLIF(b.meeting_join_url, ''), s.meeting_join_url), '')::text AS meeting_join_url,
        b.rescheduled_from_booking_id, b.reschedule_reason, b.booked_by_user_id,
        b.booked_at, b.cancelled_at, b.completed_at, b.updated_at,
        s.starts_at, s.ends_at, s.duration_minutes, d.cohort_id, d.interview_date, d.day_label,
@@ -489,7 +491,9 @@ func (q *Queries) GetEnrollmentForUpdate(ctx context.Context, id pgtype.UUID) (G
 
 const getInterviewBookingByID = `-- name: GetInterviewBookingByID :one
 SELECT b.id, b.enrollment_id, b.slot_id, b.interviewer_user_id, b.status, b.assignment_source,
-       b.meeting_provider, b.meeting_external_id, b.meeting_join_url,
+       NULLIF(COALESCE(NULLIF(b.meeting_provider, ''), s.meeting_provider), '')::text AS meeting_provider,
+       b.meeting_external_id,
+       NULLIF(COALESCE(NULLIF(b.meeting_join_url, ''), s.meeting_join_url), '')::text AS meeting_join_url,
        b.rescheduled_from_booking_id, b.reschedule_reason, b.booked_by_user_id,
        b.booked_at, b.cancelled_at, b.completed_at, b.updated_at,
        s.starts_at, s.ends_at, s.duration_minutes, d.cohort_id, d.interview_date, d.day_label,
@@ -1249,7 +1253,9 @@ func (q *Queries) ListAdminInterviewSlots(ctx context.Context, dollar_1 pgtype.U
 
 const listInterviewBookingsByEnrollmentID = `-- name: ListInterviewBookingsByEnrollmentID :many
 SELECT b.id, b.enrollment_id, b.slot_id, b.interviewer_user_id, b.status, b.assignment_source,
-       b.meeting_provider, b.meeting_join_url, b.rescheduled_from_booking_id, b.reschedule_reason,
+       NULLIF(COALESCE(NULLIF(b.meeting_provider, ''), s.meeting_provider), '')::text AS meeting_provider,
+       NULLIF(COALESCE(NULLIF(b.meeting_join_url, ''), s.meeting_join_url), '')::text AS meeting_join_url,
+       b.rescheduled_from_booking_id, b.reschedule_reason,
        b.booked_at, b.completed_at, b.updated_at,
        s.starts_at, s.ends_at, s.duration_minutes, d.interview_date, d.day_label,
        iu.full_name AS interviewer_name

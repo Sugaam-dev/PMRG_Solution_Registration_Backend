@@ -214,6 +214,9 @@ func (s *SupabaseProvider) DeleteUser(ctx context.Context, authSubject string) e
 	if err != nil {
 		return ErrProviderUnavailable
 	}
+	if status == http.StatusNotFound {
+		return nil
+	}
 	if status < 200 || status >= 300 {
 		return ErrProviderUnavailable
 	}

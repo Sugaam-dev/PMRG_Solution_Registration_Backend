@@ -46,3 +46,57 @@ func TestParseAndValidateAdultDOB(t *testing.T) {
 		}
 	})
 }
+
+func TestCandidateRegistrationValidators(t *testing.T) {
+	t.Run("full_name", func(t *testing.T) {
+		for _, ok := range []string{"Aarav Sharma", "Sita Devi", "Mary Jane"} {
+			if err := ValidateCandidateFullName(ok); err != nil {
+				t.Fatalf("expected %q to pass, got %v", ok, err)
+			}
+		}
+		for _, bad := range []string{"", "A", "Aarav123", "Aarav@Sharma", "John_Doe", "12345", "Jane.Doe"} {
+			if err := ValidateCandidateFullName(bad); err == nil {
+				t.Fatalf("expected %q to fail full_name validation", bad)
+			}
+		}
+	})
+
+	t.Run("email", func(t *testing.T) {
+		for _, ok := range []string{"aarav@college.edu.in", "user.name+1@example.com"} {
+			if err := ValidateCandidateEmail(ok); err != nil {
+				t.Fatalf("expected %q to pass, got %v", ok, err)
+			}
+		}
+		for _, bad := range []string{"", "invalid", "a@b", "a@localhost", "a..b@example.com", "a@b..com"} {
+			if err := ValidateCandidateEmail(bad); err == nil {
+				t.Fatalf("expected %q to fail email validation", bad)
+			}
+		}
+	})
+
+	t.Run("phone", func(t *testing.T) {
+		for _, ok := range []string{"+919876543210", "+14155552671", "+447700900077"} {
+			if err := ValidateCandidatePhone(ok); err != nil {
+				t.Fatalf("expected %q to pass, got %v", ok, err)
+			}
+		}
+		for _, bad := range []string{"", "9876543210", "+91987654321", "+9198765432101", "+911234567890", "+01234567"} {
+			if err := ValidateCandidatePhone(bad); err == nil {
+				t.Fatalf("expected %q to fail phone validation", bad)
+			}
+		}
+	})
+
+	t.Run("password", func(t *testing.T) {
+		for _, ok := range []string{"CandPass!2026", "Strong@123"} {
+			if err := ValidateCandidatePassword(ok); err != nil {
+				t.Fatalf("expected %q to pass, got %v", ok, err)
+			}
+		}
+		for _, bad := range []string{"Ab1!xyz", "lowercase123!", "UPPERCASE123!", "NoDigits!Here", "NoSpecial123", "Has Space!123"} {
+			if err := ValidateCandidatePassword(bad); err == nil {
+				t.Fatalf("expected %q to fail password validation", bad)
+			}
+		}
+	})
+}

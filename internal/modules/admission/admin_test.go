@@ -94,3 +94,15 @@ func TestComputeCompleteness(t *testing.T) {
 		t.Fatalf("expected fully complete submitted state, got %+v", c3)
 	}
 }
+
+func TestPGTypeUUIDSliceEncodePlan(t *testing.T) {
+	m := pgtype.NewMap()
+	id := pgtype.UUID{Bytes: uuid.New(), Valid: true}
+	if plan := m.PlanEncode(pgtype.UUIDOID, pgtype.BinaryFormatCode, id); plan == nil {
+		t.Fatal("expected binary encode plan for pgtype.UUID")
+	}
+	ids := []pgtype.UUID{id}
+	if plan := m.PlanEncode(pgtype.UUIDArrayOID, pgtype.BinaryFormatCode, ids); plan == nil {
+		t.Fatal("expected binary encode plan for []pgtype.UUID")
+	}
+}

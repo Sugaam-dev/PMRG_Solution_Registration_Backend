@@ -3,6 +3,7 @@ package admission
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -43,6 +44,7 @@ func RegisterRoutes(v1 chi.Router, svc *Service, idSvc *identity.Service, allowe
 	v1.Route("/admin/candidates", func(r chi.Router) {
 		r.Use(authMW, csrf, identity.RequireRoles("admin", "hr"), identity.RequireMFA_AAL2)
 		r.Get("/{userId}", handleAdminGetCandidateDetail(svc))
+		r.With(identity.RequireRoles("admin")).Delete("/{userId}", handleAdminDeleteCandidate(svc))
 	})
 }
 
@@ -81,6 +83,9 @@ func writeErr(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, identity.ErrInvalidBirthDate), errors.Is(err, ErrValidation):
 		httpserver.WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid request payload", nil)
 	default:
+		if sLogger := slog.Default(); sLogger != nil {
+			sLogger.Error("admission_internal_error", slog.String("request_id", middleware.GetRequestID(r.Context())), slog.String("error", err.Error()))
+		}
 		httpserver.WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Operation failed", nil)
 	}
 }
@@ -368,5 +373,21 @@ func handleAdminGetCandidateDetail(svc *Service) http.HandlerFunc {
 			return
 		}
 		httpserver.WriteJSON(w, http.StatusOK, res)
+	}
+}
+
+func handleAdminDeleteCandidate(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, _ := identity.GetAuthenticatedUser(r.Context())
+		userID, err := uuid.Parse(chi.URLParam(r, "userId"))
+		if err != nil {
+			httpserver.WriteError(w, r, http.StatusBadRequest, "INVALID_ID", "Invalid userId", nil)
+			return
+		}
+		if err := svc.AdminDeleteCandidate(r.Context(), actor, userID, r.RemoteAddr, r.UserAgent(), middleware.GetRequestID(r.Context())); err != nil {
+			writeErr(w, r, err)
+			return
+		}
+		httpserver.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "user_id": userID})
 	}
 }

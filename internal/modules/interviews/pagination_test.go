@@ -37,4 +37,16 @@ func TestParsePagination(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("custom_max_500", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/admin/interviews/slots?page=1&page_size=500", nil)
+		page, size, err := parsePagination(req, 20, 500)
+		if err != nil || page != 1 || size != 500 {
+			t.Fatalf("expected page=1 size=500, got page=%d size=%d err=%v", page, size, err)
+		}
+		reqTooHigh := httptest.NewRequest("GET", "/admin/interviews/slots?page=1&page_size=501", nil)
+		if _, _, err := parsePagination(reqTooHigh, 20, 500); err == nil {
+			t.Fatal("expected error for page_size=501")
+		}
+	})
 }

@@ -34,6 +34,14 @@ func themeForEvent(eventType, title string) emailTheme {
 			Heading:    "Admin Sign-In Verification Code",
 			FooterNote: "This one-time code expires in 10 minutes. If you did not attempt to sign in, please review your account security immediately.",
 		}
+	case eventType == "interview_booked_admin":
+		return emailTheme{
+			Badge:      "Admin Slot Alert",
+			BadgeBg:    "#0284c7",
+			BadgeColor: "#ffffff",
+			Heading:    title,
+			FooterNote: "Sign in to the PMRG Admin Panel to inspect the candidate, set or update the meeting link, or manage interview schedules.",
+		}
 	case strings.HasPrefix(eventType, "interview_"):
 		return emailTheme{
 			Badge:      "Interaction & Interview",
@@ -121,12 +129,18 @@ func renderEmailHTML(message db.ClaimEmailNotificationRow) string {
 		if colonIdx := strings.Index(line, ":"); colonIdx > 0 && colonIdx <= 24 {
 			key := strings.TrimSpace(line[:colonIdx])
 			val := strings.TrimSpace(line[colonIdx+1:])
-			isSimpleKey := key != "" && !strings.ContainsAny(key, ".,!?") && (key == "Date" || key == "Time" || key == "Duration" || key == "Meeting Link" || key == "Reason" || key == "Track" || key == "Cohort" || key == "Amount" || key == "Status")
+			isSimpleKey := key != "" && !strings.ContainsAny(key, ".,!?") && (key == "Candidate" || key == "Email" || key == "Batch" || key == "Date" || key == "Time" || key == "Duration" || key == "Meeting Link" || key == "Reason" || key == "Track" || key == "Cohort" || key == "Amount" || key == "Status")
 			if isSimpleKey && val != "" {
 				valHTML := html.EscapeString(val)
-				if key == "Meeting Link" && (strings.HasPrefix(val, "https://") || strings.HasPrefix(val, "http://")) {
-					safeURL := html.EscapeString(val)
-					valHTML = fmt.Sprintf(`<a href="%s" style="color:#0284c7;font-weight:600;text-decoration:underline;">Join Interview Meeting</a>`, safeURL)
+				if key == "Meeting Link" {
+					lowerVal := strings.ToLower(val)
+					if strings.HasPrefix(lowerVal, "https://") || strings.HasPrefix(lowerVal, "http://") {
+						safeURL := html.EscapeString(val)
+						valHTML = fmt.Sprintf(
+							`<a href="%s" style="color:#0284c7;font-weight:600;text-decoration:underline;">Join Interview Meeting</a><div style="margin-top:4px;font-size:12px;font-weight:400;color:#475569;word-break:break-all;">%s</div>`,
+							safeURL, safeURL,
+						)
+					}
 				}
 				detailRows.WriteString(fmt.Sprintf(`
                   <tr>

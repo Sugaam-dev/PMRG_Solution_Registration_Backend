@@ -76,6 +76,18 @@ func NewService(pool *pgxpool.Pool, idSvc *identity.Service, cfg config.Config, 
 	}
 }
 
+func mergeSlotMeetingURL(primaryProv, primaryURL, fallbackProv, fallbackURL pgtype.Text) (pgtype.Text, pgtype.Text) {
+	if primaryURL.Valid && strings.TrimSpace(primaryURL.String) != "" {
+		clean := strings.TrimSpace(primaryURL.String)
+		return primaryProv, pgtype.Text{String: clean, Valid: true}
+	}
+	if fallbackURL.Valid && strings.TrimSpace(fallbackURL.String) != "" {
+		clean := strings.TrimSpace(fallbackURL.String)
+		return fallbackProv, pgtype.Text{String: clean, Valid: true}
+	}
+	return primaryProv, pgtype.Text{Valid: false}
+}
+
 func toPGUUID(id uuid.UUID) pgtype.UUID {
 	return pgtype.UUID{Bytes: id, Valid: true}
 }
@@ -428,6 +440,7 @@ type BulkCreateSlotsRequest struct {
 type BulkCreateSlotsResult struct {
 	DaysCreated  int `json:"days_created"`
 	SlotsCreated int `json:"slots_created"`
+	SlotsUpdated int `json:"slots_updated"`
 	SlotsSkipped int `json:"slots_skipped"`
 }
 
@@ -447,7 +460,7 @@ func (s *Service) BulkCreateInterviewSlots(ctx context.Context, actor identity.A
 		endDateStr = strings.TrimSpace(req.StartDate)
 	}
 	endDate, err := time.Parse("2006-01-02", endDateStr)
-	if err != nil || endDate.Before(startDate) || endDate.Sub(startDate) > 30*24*time.Hour {
+	if err != nil || endDate.Before(startDate) || endDate.Sub(startDate) > 180*24*time.Hour {
 		return BulkCreateSlotsResult{}, ErrValidation
 	}
 
@@ -522,13 +535,25 @@ func (s *Service) BulkCreateInterviewSlots(ctx context.Context, actor identity.A
 					continue
 				}
 				if s.pool != nil {
-					var exists int
+					var existingSlotID uuid.UUID
+					var existingBooked int32
+					var existingURL pgtype.Text
 					err := s.pool.QueryRow(ctx, `
-						SELECT 1 FROM pmrg.interview_slots
+						SELECT id, booked_count, meeting_join_url FROM pmrg.interview_slots
 						WHERE day_id = $1 AND starts_at < $3 AND ends_at > $2
 						LIMIT 1
-					`, day.ID, cur, slotEnd).Scan(&exists)
+					`, day.ID, cur, slotEnd).Scan(&existingSlotID, &existingBooked, &existingURL)
 					if err == nil {
+						if meetingURL.Valid && existingBooked == 0 && strings.TrimSpace(existingURL.String) != meetingURL.String {
+							if _, uerr := s.pool.Exec(ctx, `
+								UPDATE pmrg.interview_slots
+								SET meeting_provider = $2, meeting_join_url = $3, updated_at = now()
+								WHERE id = $1
+							`, existingSlotID, meetingProvider, meetingURL); uerr == nil {
+								res.SlotsUpdated++
+								continue
+							}
+						}
 						res.SlotsSkipped++
 						continue
 					}
@@ -649,6 +674,41 @@ func (s *Service) UpdateInterviewSlot(ctx context.Context, actor identity.Authen
 	if err != nil {
 		return db.PmrgInterviewSlot{}, mapPGConstraintErr(err)
 	}
+	if req.MeetingJoinURL != nil && s.pool != nil {
+		if _, uerr := s.pool.Exec(ctx, `
+			UPDATE pmrg.interview_bookings
+			SET meeting_provider = $2,
+			    meeting_join_url = $3,
+			    updated_at = now()
+			WHERE slot_id = $1 AND status = 'confirmed'
+		`, slot.ID, meetingProvider, meetingURL); uerr == nil && meetingURL.Valid && strings.TrimSpace(meetingURL.String) != "" {
+			var bookingID, enrollmentID pgtype.UUID
+			if berr := s.pool.QueryRow(ctx, `
+				SELECT id, enrollment_id
+				FROM pmrg.interview_bookings
+				WHERE slot_id = $1 AND status = 'confirmed'
+				LIMIT 1
+			`, slot.ID).Scan(&bookingID, &enrollmentID); berr == nil {
+				var candUID pgtype.UUID
+				if cerr := s.pool.QueryRow(ctx, `
+					SELECT sp.user_id
+					FROM pmrg.enrollments e
+					JOIN pmrg.student_profiles sp ON sp.id = e.student_id
+					WHERE e.id = $1
+				`, enrollmentID).Scan(&candUID); cerr == nil {
+					bUUID := uuid.UUID(bookingID.Bytes)
+					sum := sha256.Sum256([]byte(strings.TrimSpace(meetingURL.String)))
+					dedupeKey := fmt.Sprintf("interview.slotlink.%s.%x", bUUID.String(), sum[:6])
+					body := fmt.Sprintf("Your interview meeting link has been added.\n%s", formatInterviewWindowIST(updated.StartsAt.Time, updated.EndsAt.Time, updated.DurationMinutes, strings.TrimSpace(meetingURL.String)))
+					_ = s.dispatchNotification(ctx, s.queries, uuid.UUID(candUID.Bytes), "interview_meeting_link", "Interview Meeting Link Updated", body, dedupeKey, "interview_booking", bUUID, map[string]any{
+						"booking_id":       bUUID.String(),
+						"meeting_join_url": strings.TrimSpace(meetingURL.String),
+						"starts_at":        updated.StartsAt.Time.UTC().Format(time.RFC3339),
+					})
+				}
+			}
+		}
+	}
 	s.idSvc.WriteAudit(ctx, actor, reqID, clientIP, userAgent, "INTERVIEW_SLOT_UPDATED", "interview_slot", slotID.String(), map[string]any{"status": status})
 	return updated, nil
 }
@@ -657,6 +717,7 @@ func (s *Service) DeleteUnbookedInterviewSlot(ctx context.Context, actor identit
 	if s.pool == nil {
 		return ErrValidation
 	}
+	s.reconcileOrphanedSlotState(ctx)
 	slot, err := s.queries.GetInterviewSlotByID(ctx, toPGUUID(slotID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -667,11 +728,24 @@ func (s *Service) DeleteUnbookedInterviewSlot(ctx context.Context, actor identit
 	if slot.BookedCount > 0 {
 		return ErrValidation
 	}
-	var bookingCount int
-	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM pmrg.interview_bookings WHERE slot_id = $1`, slot.ID).Scan(&bookingCount); err != nil {
+	var blockingCount int
+	if err := s.pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM pmrg.interview_bookings b
+		JOIN pmrg.enrollments e ON e.id = b.enrollment_id
+		JOIN pmrg.student_profiles sp ON sp.id = e.student_id
+		JOIN pmrg.app_users u ON u.id = sp.user_id
+		WHERE b.slot_id = $1
+		  AND (
+		    b.status <> 'cancelled'
+		    OR u.deleted_at IS NULL
+		    OR EXISTS (SELECT 1 FROM pmrg.interview_evaluations ev WHERE ev.booking_id = b.id)
+		    OR EXISTS (SELECT 1 FROM pmrg.selection_decisions sd WHERE sd.booking_id = b.id)
+		  )
+	`, slot.ID).Scan(&blockingCount); err != nil {
 		return err
 	}
-	if bookingCount > 0 {
+	if blockingCount > 0 {
 		return ErrValidation
 	}
 
@@ -681,6 +755,20 @@ func (s *Service) DeleteUnbookedInterviewSlot(ctx context.Context, actor identit
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM pmrg.interview_bookings b
+		USING pmrg.enrollments e, pmrg.student_profiles sp, pmrg.app_users u
+		WHERE b.slot_id = $1
+		  AND b.enrollment_id = e.id
+		  AND sp.id = e.student_id
+		  AND u.id = sp.user_id
+		  AND b.status = 'cancelled'
+		  AND u.deleted_at IS NOT NULL
+		  AND NOT EXISTS (SELECT 1 FROM pmrg.interview_evaluations ev WHERE ev.booking_id = b.id)
+		  AND NOT EXISTS (SELECT 1 FROM pmrg.selection_decisions sd WHERE sd.booking_id = b.id)
+	`, slot.ID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM pmrg.interview_slots WHERE id = $1`, slot.ID); err != nil {
 		return err
 	}
@@ -697,6 +785,26 @@ func (s *Service) DeleteUnbookedInterviewSlot(ctx context.Context, actor identit
 	return nil
 }
 
+// DeleteUnbookedInterviewDay removes all unbooked slots on the given interview day
+// (and deletes the day itself when no booked slots remain).
+func (s *Service) DeleteUnbookedInterviewDay(ctx context.Context, actor identity.AuthenticatedUser, dayID uuid.UUID, clientIP, userAgent, reqID string) (int64, bool, error) {
+	if s.pool == nil || dayID == uuid.Nil {
+		return 0, false, ErrValidation
+	}
+	if _, err := s.queries.GetInterviewDayByID(ctx, toPGUUID(dayID)); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return 0, false, ErrNotFound
+		}
+		return 0, false, err
+	}
+
+	res, err := s.cleanupUnbookedSlots(ctx, &actor, nil, &dayID, false, clientIP, userAgent, reqID)
+	if err != nil {
+		return 0, false, err
+	}
+	return res.DeletedSlots, res.DeletedDays > 0, nil
+}
+
 type CleanupPastSlotsResult struct {
 	DeletedSlots int64 `json:"deleted_slots"`
 	DeletedDays  int64 `json:"deleted_days"`
@@ -705,8 +813,25 @@ type CleanupPastSlotsResult struct {
 // CleanupPastUnbookedSlots removes expired unbooked interview slots (and empty past interview days)
 // while preserving any past slots that have interview_bookings referencing them.
 func (s *Service) CleanupPastUnbookedSlots(ctx context.Context, actor *identity.AuthenticatedUser, cohortID *uuid.UUID, clientIP, userAgent, reqID string) (CleanupPastSlotsResult, error) {
+	return s.cleanupUnbookedSlots(ctx, actor, cohortID, nil, true, clientIP, userAgent, reqID)
+}
+
+// DeleteAllUnbookedSlots removes all unbooked interview slots (past and upcoming) matching
+// the optional cohort/day filters and removes any empty interview days left behind,
+// while preserving booked slots and any slot referenced by interview_bookings.
+func (s *Service) DeleteAllUnbookedSlots(ctx context.Context, actor identity.AuthenticatedUser, cohortID, dayID *uuid.UUID, clientIP, userAgent, reqID string) (CleanupPastSlotsResult, error) {
+	if s.pool == nil {
+		return CleanupPastSlotsResult{}, ErrValidation
+	}
+	return s.cleanupUnbookedSlots(ctx, &actor, cohortID, dayID, false, clientIP, userAgent, reqID)
+}
+
+func (s *Service) cleanupUnbookedSlots(ctx context.Context, actor *identity.AuthenticatedUser, cohortID, dayID *uuid.UUID, pastOnly bool, clientIP, userAgent, reqID string) (CleanupPastSlotsResult, error) {
 	if s.pool == nil {
 		return CleanupPastSlotsResult{}, nil
+	}
+	if !pastOnly {
+		s.reconcileOrphanedSlotState(ctx)
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -715,8 +840,33 @@ func (s *Service) CleanupPastUnbookedSlots(ctx context.Context, actor *identity.
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	var cohortParam any
-	if cohortID != nil {
+	if cohortID != nil && *cohortID != uuid.Nil {
 		cohortParam = *cohortID
+	}
+	var dayParam any
+	if dayID != nil && *dayID != uuid.Nil {
+		dayParam = *dayID
+	}
+
+	if !pastOnly {
+		if _, err := tx.Exec(ctx, `
+			DELETE FROM pmrg.interview_bookings b
+			USING pmrg.interview_slots s, pmrg.interview_days d, pmrg.enrollments e, pmrg.student_profiles sp, pmrg.app_users u
+			WHERE b.slot_id = s.id
+			  AND s.day_id = d.id
+			  AND b.enrollment_id = e.id
+			  AND sp.id = e.student_id
+			  AND u.id = sp.user_id
+			  AND ($1::uuid IS NULL OR d.cohort_id = $1)
+			  AND ($2::uuid IS NULL OR s.day_id = $2)
+			  AND s.booked_count = 0
+			  AND b.status = 'cancelled'
+			  AND u.deleted_at IS NOT NULL
+			  AND NOT EXISTS (SELECT 1 FROM pmrg.interview_evaluations ev WHERE ev.booking_id = b.id)
+			  AND NOT EXISTS (SELECT 1 FROM pmrg.selection_decisions sd WHERE sd.booking_id = b.id)
+		`, cohortParam, dayParam); err != nil {
+			return CleanupPastSlotsResult{}, err
+		}
 	}
 
 	tagSlots, err := tx.Exec(ctx, `
@@ -724,10 +874,11 @@ func (s *Service) CleanupPastUnbookedSlots(ctx context.Context, actor *identity.
 		USING pmrg.interview_days d
 		WHERE s.day_id = d.id
 		  AND ($1::uuid IS NULL OR d.cohort_id = $1)
-		  AND s.ends_at < now()
+		  AND ($2::uuid IS NULL OR s.day_id = $2)
+		  AND (NOT $3::boolean OR s.ends_at < now())
 		  AND s.booked_count = 0
 		  AND NOT EXISTS (SELECT 1 FROM pmrg.interview_bookings b WHERE b.slot_id = s.id)
-	`, cohortParam)
+	`, cohortParam, dayParam, pastOnly)
 	if err != nil {
 		return CleanupPastSlotsResult{}, err
 	}
@@ -735,9 +886,10 @@ func (s *Service) CleanupPastUnbookedSlots(ctx context.Context, actor *identity.
 	tagDays, err := tx.Exec(ctx, `
 		DELETE FROM pmrg.interview_days d
 		WHERE ($1::uuid IS NULL OR d.cohort_id = $1)
-		  AND d.interview_date < CURRENT_DATE
+		  AND ($2::uuid IS NULL OR d.id = $2)
+		  AND (NOT $3::boolean OR d.interview_date < CURRENT_DATE)
 		  AND NOT EXISTS (SELECT 1 FROM pmrg.interview_slots s WHERE s.day_id = d.id)
-	`, cohortParam)
+	`, cohortParam, dayParam, pastOnly)
 	if err != nil {
 		return CleanupPastSlotsResult{}, err
 	}
@@ -751,9 +903,14 @@ func (s *Service) CleanupPastUnbookedSlots(ctx context.Context, actor *identity.
 		DeletedDays:  tagDays.RowsAffected(),
 	}
 	if actor != nil && (res.DeletedSlots > 0 || res.DeletedDays > 0) {
-		s.idSvc.WriteAudit(ctx, *actor, reqID, clientIP, userAgent, "INTERVIEW_SLOTS_CLEANED", "interview_slot", "cleanup", map[string]any{
+		action := "INTERVIEW_SLOTS_CLEANED"
+		if !pastOnly {
+			action = "INTERVIEW_ALL_UNBOOKED_SLOTS_DELETED"
+		}
+		s.idSvc.WriteAudit(ctx, *actor, reqID, clientIP, userAgent, action, "interview_slot", "cleanup", map[string]any{
 			"deleted_slots": res.DeletedSlots,
 			"deleted_days":  res.DeletedDays,
+			"past_only":     pastOnly,
 		})
 	}
 	return res, nil
@@ -766,7 +923,55 @@ type PagedSlotsResult struct {
 	Total    int64                           `json:"total"`
 }
 
+func (s *Service) reconcileOrphanedSlotState(ctx context.Context) {
+	if s.pool == nil {
+		return
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Cancel any lingering confirmed/completed bookings belonging to deleted candidate accounts.
+	_, _ = tx.Exec(ctx, `
+		UPDATE pmrg.interview_bookings b
+		SET status = 'cancelled', cancelled_at = COALESCE(b.cancelled_at, now()), updated_at = now()
+		FROM pmrg.enrollments e, pmrg.student_profiles sp, pmrg.app_users u
+		WHERE b.enrollment_id = e.id
+		  AND sp.id = e.student_id
+		  AND u.id = sp.user_id
+		  AND u.deleted_at IS NOT NULL
+		  AND b.status IN ('confirmed', 'completed')
+	`)
+
+	// Sync booked_count on any slot whose counter drifted from active bookings (reopening orphaned 1/1 slots).
+	_, _ = tx.Exec(ctx, `
+		UPDATE pmrg.interview_slots s
+		SET booked_count = sub.actual_count,
+			status = CASE
+				WHEN sub.actual_count = 0 AND s.status <> 'cancelled' THEN 'open'
+				ELSE s.status
+			END,
+			updated_at = now()
+		FROM (
+			SELECT s2.id,
+			       (
+			           SELECT count(*)::int
+			           FROM pmrg.interview_bookings b
+			           WHERE b.slot_id = s2.id AND b.status IN ('confirmed', 'completed')
+			       ) AS actual_count
+			FROM pmrg.interview_slots s2
+		) sub
+		WHERE s.id = sub.id
+		  AND s.booked_count <> sub.actual_count
+	`)
+
+	_ = tx.Commit(ctx)
+}
+
 func (s *Service) ListAdminInterviewSlots(ctx context.Context, cohortID *uuid.UUID) ([]db.ListAdminInterviewSlotsRow, error) {
+	s.reconcileOrphanedSlotState(ctx)
 	// Automatically prune expired unbooked slots & empty past days so stale dates don't accumulate in DB.
 	_, _ = s.CleanupPastUnbookedSlots(ctx, nil, cohortID, "", "", "")
 	return s.queries.ListAdminInterviewSlots(ctx, toOptPGUUID(cohortID))
@@ -776,7 +981,7 @@ func (s *Service) ListAdminInterviewSlotsPaged(ctx context.Context, cohortID, da
 	if page < 1 {
 		page = 1
 	}
-	if pageSize < 1 || pageSize > 100 {
+	if pageSize < 1 || pageSize > 500 {
 		pageSize = 20
 	}
 	scope = strings.TrimSpace(scope)
@@ -789,6 +994,7 @@ func (s *Service) ListAdminInterviewSlotsPaged(ctx context.Context, cohortID, da
 		scope = ""
 	}
 	if page == 1 {
+		s.reconcileOrphanedSlotState(ctx)
 		_, _ = s.CleanupPastUnbookedSlots(ctx, nil, cohortID, "", "", "")
 	}
 
@@ -891,6 +1097,7 @@ func (s *Service) ListStaffForAssignment(ctx context.Context) ([]db.ListStaffUse
 }
 
 func (s *Service) ListAvailableSlotsForCandidate(ctx context.Context, actor identity.AuthenticatedUser) ([]PublicSlotDTO, error) {
+	s.reconcileOrphanedSlotState(ctx)
 	profile, err := s.queries.GetStudentProfileByUserID(ctx, toPGUUID(actor.UserID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1049,7 +1256,8 @@ func (s *Service) bookSlotShared(
 		return BookingDTO{}, err
 	}
 
-	if _, err := q.IncrementSlotBookedCount(ctx, slot.ID); err != nil {
+	incSlot, err := q.IncrementSlotBookedCount(ctx, slot.ID)
+	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return BookingDTO{}, ErrSlotUnavailable
 		}
@@ -1061,8 +1269,7 @@ func (s *Service) bookSlotShared(
 		interviewerID = toPGUUID(*overrideInterviewer)
 	}
 
-	meetingProv := slot.MeetingProvider
-	meetingURL := slot.MeetingJoinUrl
+	meetingProv, meetingURL := mergeSlotMeetingURL(slot.MeetingProvider, slot.MeetingJoinUrl, incSlot.MeetingProvider, incSlot.MeetingJoinUrl)
 	if validatedOverride != nil {
 		meetingProv = pgtype.Text{String: validatedOverride.Provider, Valid: true}
 		meetingURL = pgtype.Text{String: validatedOverride.RawURL, Valid: true}
@@ -1087,10 +1294,11 @@ func (s *Service) bookSlotShared(
 		return BookingDTO{}, err
 	}
 
-	candUser, err := s.lookupEnrollmentCandidateUser(ctx, tx, enrollment.ID)
+	candCtx, err := s.lookupEnrollmentBookingContext(ctx, tx, enrollment.ID)
 	if err != nil {
 		return BookingDTO{}, err
 	}
+	candUser := candCtx.UserID
 	bookingUUID := uuid.UUID(booking.ID.Bytes)
 	dedupeKey := fmt.Sprintf("interview.%s.%s", source, bookingUUID.String())
 	eventType := "interview_booked"
@@ -1102,11 +1310,42 @@ func (s *Service) bookSlotShared(
 	joinLink := strings.TrimSpace(meetingURL.String)
 	body := fmt.Sprintf("Your PMRG internship interview has been confirmed.\n%s", formatInterviewWindowIST(slot.StartsAt.Time, slot.EndsAt.Time, slot.DurationMinutes, joinLink))
 	if err := s.dispatchNotification(ctx, q, candUser, eventType, title, body, dedupeKey, "interview_booking", bookingUUID, map[string]any{
-		"booking_id":    bookingUUID.String(),
-		"enrollment_id": enrollmentID.String(),
-		"starts_at":     slot.StartsAt.Time.UTC().Format(time.RFC3339),
+		"booking_id":       bookingUUID.String(),
+		"enrollment_id":    enrollmentID.String(),
+		"starts_at":        slot.StartsAt.Time.UTC().Format(time.RFC3339),
+		"meeting_join_url": joinLink,
 	}); err != nil {
 		return BookingDTO{}, err
+	}
+
+	if source == "candidate_self_booked" {
+		adminIDs, err := s.listActiveAdminUserIDsTx(ctx, tx)
+		if err != nil {
+			return BookingDTO{}, err
+		}
+		adminTitle := fmt.Sprintf("Interview Slot Booked: %s (%s)", candCtx.FullName, candCtx.InternCode)
+		adminBody := fmt.Sprintf(
+			"A candidate has booked an interview slot.\nCandidate: %s (%s)\nEmail: %s\nBatch: %s\n%s",
+			candCtx.FullName,
+			candCtx.InternCode,
+			candCtx.PrimaryEmail,
+			candCtx.CohortName,
+			formatInterviewWindowIST(slot.StartsAt.Time, slot.EndsAt.Time, slot.DurationMinutes, joinLink),
+		)
+		if joinLink == "" {
+			adminBody += "\nMeeting Link: Not set"
+		}
+		for _, adminID := range adminIDs {
+			adminDedupe := fmt.Sprintf("interview.admin.%s.%s", bookingUUID.String(), adminID.String())
+			if err := s.dispatchNotification(ctx, q, adminID, "interview_booked_admin", adminTitle, adminBody, adminDedupe, "interview_booking", bookingUUID, map[string]any{
+				"booking_id":      bookingUUID.String(),
+				"enrollment_id":   enrollmentID.String(),
+				"candidate_email": candCtx.PrimaryEmail,
+				"starts_at":       slot.StartsAt.Time.UTC().Format(time.RFC3339),
+			}); err != nil {
+				return BookingDTO{}, err
+			}
+		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -1218,12 +1457,7 @@ func (s *Service) AdminRescheduleBooking(ctx context.Context, actor identity.Aut
 	if !interviewerID.Valid {
 		interviewerID = lockedBooking.InterviewerUserID
 	}
-	meetingProv := newSlot.MeetingProvider
-	meetingURL := newSlot.MeetingJoinUrl
-	if !meetingURL.Valid {
-		meetingProv = lockedBooking.MeetingProvider
-		meetingURL = lockedBooking.MeetingJoinUrl
-	}
+	meetingProv, meetingURL := mergeSlotMeetingURL(newSlot.MeetingProvider, newSlot.MeetingJoinUrl, lockedBooking.MeetingProvider, lockedBooking.MeetingJoinUrl)
 
 	newBooking, err := q.CreateInterviewBooking(ctx, db.CreateInterviewBookingParams{
 		EnrollmentID:             enrollment.ID,
@@ -1247,7 +1481,7 @@ func (s *Service) AdminRescheduleBooking(ctx context.Context, actor identity.Aut
 	newBookingUUID := uuid.UUID(newBooking.ID.Bytes)
 	dedupeKey := fmt.Sprintf("interview.rescheduled.%s", newBookingUUID.String())
 	title := "Interview Rescheduled"
-	body := fmt.Sprintf("Your interview schedule has been updated.\n%s\nReason: %s", formatInterviewWindowIST(newSlot.StartsAt.Time, newSlot.EndsAt.Time, newSlot.DurationMinutes, strings.TrimSpace(newSlot.MeetingJoinUrl.String)), reason)
+	body := fmt.Sprintf("Your interview schedule has been updated.\n%s\nReason: %s", formatInterviewWindowIST(newSlot.StartsAt.Time, newSlot.EndsAt.Time, newSlot.DurationMinutes, strings.TrimSpace(meetingURL.String)), reason)
 	if err := s.dispatchNotification(ctx, q, candUser, "interview_rescheduled", title, body, dedupeKey, "interview_booking", newBookingUUID, map[string]any{
 		"old_booking_id": bookingID.String(),
 		"new_booking_id": newBookingUUID.String(),
@@ -1385,8 +1619,12 @@ func (s *Service) ListInterviewBookingsPaged(ctx context.Context, actor identity
 		FROM pmrg.interview_bookings b
 		JOIN pmrg.interview_slots s ON s.id = b.slot_id
 		JOIN pmrg.interview_days d ON d.id = s.day_id
+		JOIN pmrg.enrollments e ON e.id = b.enrollment_id
+		JOIN pmrg.student_profiles sp ON sp.id = e.student_id
+		JOIN pmrg.app_users cu ON cu.id = sp.user_id
 		LEFT JOIN pmrg.selection_decisions sd ON sd.enrollment_id = b.enrollment_id
-		WHERE ($1::uuid IS NULL OR d.cohort_id = $1)
+		WHERE cu.deleted_at IS NULL
+		  AND ($1::uuid IS NULL OR d.cohort_id = $1)
 		  AND ($2::text = '' OR b.status = $2)
 		  AND ($3::uuid IS NULL OR b.interviewer_user_id = $3)
 		  AND ($4::text = '' OR ($4 = 'pending' AND sd.id IS NULL))`,
@@ -1417,7 +1655,8 @@ func (s *Service) ListInterviewBookingsPaged(ctx context.Context, actor identity
 		LEFT JOIN pmrg.app_users iu ON iu.id = b.interviewer_user_id
 		LEFT JOIN pmrg.interview_evaluations ev ON ev.booking_id = b.id
 		LEFT JOIN pmrg.selection_decisions sd ON sd.enrollment_id = b.enrollment_id
-		WHERE ($1::uuid IS NULL OR d.cohort_id = $1)
+		WHERE cu.deleted_at IS NULL
+		  AND ($1::uuid IS NULL OR d.cohort_id = $1)
 		  AND ($2::text = '' OR b.status = $2)
 		  AND ($3::uuid IS NULL OR b.interviewer_user_id = $3)
 		  AND ($4::text = '' OR ($4 = 'pending' AND sd.id IS NULL))
@@ -1979,9 +2218,37 @@ func (s *Service) GetAdminEnrollmentInterviewDetail(ctx context.Context, enrollm
 }
 
 func (s *Service) GetAdminSprintA3Stats(ctx context.Context) (map[string]any, error) {
-	stats, err := s.queries.GetSprintA3AdminStats(ctx)
-	if err != nil {
-		return nil, err
+	var stats db.GetSprintA3AdminStatsRow
+	if s.pool != nil {
+		err := s.pool.QueryRow(ctx, `
+			SELECT
+				(SELECT COUNT(DISTINCT e.id) FROM pmrg.enrollments e JOIN pmrg.student_profiles sp ON sp.id = e.student_id JOIN pmrg.app_users u ON u.id = sp.user_id WHERE u.deleted_at IS NULL AND e.application_status IN ('submitted', 'under_review')) AS submitted_eligible_for_scheduling,
+				(SELECT COUNT(DISTINCT b.id) FROM pmrg.interview_bookings b JOIN pmrg.enrollments e ON e.id = b.enrollment_id JOIN pmrg.student_profiles sp ON sp.id = e.student_id JOIN pmrg.app_users u ON u.id = sp.user_id WHERE u.deleted_at IS NULL AND b.status = 'confirmed') AS scheduled_interviews,
+				(SELECT COUNT(DISTINCT b.id) FROM pmrg.interview_bookings b JOIN pmrg.enrollments e ON e.id = b.enrollment_id JOIN pmrg.student_profiles sp ON sp.id = e.student_id JOIN pmrg.app_users u ON u.id = sp.user_id WHERE u.deleted_at IS NULL AND b.status = 'completed') AS completed_interviews,
+				(SELECT COUNT(DISTINCT ev.id) FROM pmrg.interview_evaluations ev JOIN pmrg.enrollments e ON e.id = ev.enrollment_id JOIN pmrg.student_profiles sp ON sp.id = e.student_id JOIN pmrg.app_users u ON u.id = sp.user_id WHERE u.deleted_at IS NULL) AS evaluated_interviews,
+				(SELECT COUNT(DISTINCT sd.id) FROM pmrg.selection_decisions sd JOIN pmrg.enrollments e ON e.id = sd.enrollment_id JOIN pmrg.student_profiles sp ON sp.id = e.student_id JOIN pmrg.app_users u ON u.id = sp.user_id WHERE u.deleted_at IS NULL AND sd.decision = 'selected') AS selected_candidates,
+				(SELECT COUNT(DISTINCT sd.id) FROM pmrg.selection_decisions sd JOIN pmrg.enrollments e ON e.id = sd.enrollment_id JOIN pmrg.student_profiles sp ON sp.id = e.student_id JOIN pmrg.app_users u ON u.id = sp.user_id WHERE u.deleted_at IS NULL AND sd.decision = 'rejected') AS not_selected_candidates,
+				(SELECT COALESCE(SUM(c.reserved_seats), 0)::bigint FROM pmrg.cohorts c) AS reserved_seats,
+				(SELECT COALESCE(SUM(c.confirmed_seats), 0)::bigint FROM pmrg.cohorts c) AS confirmed_seats
+		`).Scan(
+			&stats.SubmittedEligibleForScheduling,
+			&stats.ScheduledInterviews,
+			&stats.CompletedInterviews,
+			&stats.EvaluatedInterviews,
+			&stats.SelectedCandidates,
+			&stats.NotSelectedCandidates,
+			&stats.ReservedSeats,
+			&stats.ConfirmedSeats,
+		)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+		stats, err = s.queries.GetSprintA3AdminStats(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	cohorts, err := s.queries.ListCohorts(ctx)
 	if err != nil {
@@ -2021,6 +2288,54 @@ func (s *Service) getBookingDTOByID(ctx context.Context, bookingID uuid.UUID) (B
 		BookedAt:                 b.BookedAt.Time,
 		CompletedAt:              fromPGTimestamptz(b.CompletedAt),
 	}, nil
+}
+
+type enrollmentBookingContext struct {
+	UserID       uuid.UUID
+	FullName     string
+	PrimaryEmail string
+	InternCode   string
+	CohortName   string
+}
+
+func (s *Service) lookupEnrollmentBookingContext(ctx context.Context, tx pgx.Tx, enrollmentID pgtype.UUID) (enrollmentBookingContext, error) {
+	var out enrollmentBookingContext
+	var uid pgtype.UUID
+	err := tx.QueryRow(ctx, `
+		SELECT sp.user_id, u.full_name, u.primary_email, sp.intern_code, c.name
+		FROM pmrg.enrollments e
+		JOIN pmrg.student_profiles sp ON sp.id = e.student_id
+		JOIN pmrg.app_users u ON u.id = sp.user_id
+		JOIN pmrg.cohorts c ON c.id = e.cohort_id
+		WHERE e.id = $1
+	`, enrollmentID).Scan(&uid, &out.FullName, &out.PrimaryEmail, &out.InternCode, &out.CohortName)
+	out.UserID = uuid.UUID(uid.Bytes)
+	return out, err
+}
+
+func (s *Service) listActiveAdminUserIDsTx(ctx context.Context, tx pgx.Tx) ([]uuid.UUID, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT DISTINCT u.id
+		FROM pmrg.app_users u
+		JOIN pmrg.user_roles ur ON ur.user_id = u.id AND ur.revoked_at IS NULL
+		WHERE u.deleted_at IS NULL
+		  AND u.status = 'active'
+		  AND ur.role = 'admin'
+		ORDER BY u.id ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []uuid.UUID
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
 }
 
 func (s *Service) lookupEnrollmentCandidateUser(ctx context.Context, tx pgx.Tx, enrollmentID pgtype.UUID) (uuid.UUID, error) {

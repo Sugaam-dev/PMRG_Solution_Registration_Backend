@@ -54,7 +54,7 @@ func TestRegistrationSMTPOutbox(t *testing.T) {
 	}
 	mailpitURL := "http://127.0.0.1:" + mailpitPort.Port()
 	const email = "smtp-registration@example.test"
-	const password = "synthetic-registration-password"
+	const password = "SyntheticRegPass!2026"
 	cfg, err := config.LoadFromLookup(func(key string) (string, bool) {
 		values := map[string]string{"APP_ENV": "test", "DATABASE_URL": appDSN, "AUTH_RATE_LIMIT_PER_MIN": "100",
 			"EMAIL_ENABLED": "true", "SMTP_SECURITY": "none", "SMTP_HOST": "127.0.0.1",
@@ -87,7 +87,7 @@ func TestRegistrationSMTPOutbox(t *testing.T) {
 			t.Fatalf("%s returned %d, want %d", path, response.Code, status)
 		}
 	}
-	post("register", map[string]any{"email": email, "password": password, "full_name": "SMTP Candidate",
+	post("register", map[string]any{"email": email, "phone": "+919000000088", "password": password, "full_name": "SMTP Candidate",
 		"date_of_birth": "1999-01-01", "accepted_terms": true, "accepted_privacy": true}, http.StatusCreated)
 	resend := func() { post("resend-verification", map[string]string{"email": email}, http.StatusAccepted) }
 	resend()
@@ -156,7 +156,7 @@ func TestRegistrationSMTPOutbox(t *testing.T) {
 
 	// Force a database clock checkpoint to exercise expiry and the account attempt cap.
 	const expiredEmail = "expired@example.test"
-	post("register", map[string]any{"email": expiredEmail, "password": password, "full_name": "Expired Candidate",
+	post("register", map[string]any{"email": expiredEmail, "phone": "+919000000089", "password": password, "full_name": "Expired Candidate",
 		"date_of_birth": "1999-01-01", "accepted_terms": true, "accepted_privacy": true}, http.StatusCreated)
 	var expiredEvent db.GetRegistrationVerificationRow
 	if err := admin.QueryRow(ctx, `SELECT v.event_id FROM pmrg.registration_verifications v JOIN pmrg.app_users u ON u.id = v.user_id WHERE u.primary_email = $1`, expiredEmail).Scan(&expiredEvent.EventID); err != nil {

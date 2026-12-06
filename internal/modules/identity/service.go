@@ -90,6 +90,11 @@ func NewService(pool *pgxpool.Pool, provider auth.Provider, cfg config.Config, l
 	}
 }
 
+// DeleteAuthSubject deletes an external/local auth provider identity by auth_subject.
+func (s *Service) DeleteAuthSubject(ctx context.Context, authSubject string) error {
+	return s.provider.DeleteUser(ctx, authSubject)
+}
+
 // AuthenticateRequest verifies a bearer/cookie JWT and loads authoritative DB identity & roles.
 func (s *Service) AuthenticateRequest(ctx context.Context, token string) (AuthenticatedUser, error) {
 	claims, err := s.verifier.Verify(token)
@@ -592,6 +597,187 @@ func (s *Service) UpdateUserStatus(ctx context.Context, actor AuthenticatedUser,
 	}
 	actorUID := pgtype.UUID{Bytes: actor.UserID, Valid: true}
 	s.writeAudit(ctx, &actorUID, strings.Join(actor.Roles, ","), reqID, clientIP, userAgent, "USER_STATUS_UPDATED", "app_user", targetUserID.String(), map[string]any{"status": status})
+	return nil
+}
+
+// AdminStaffUserDTO represents an administrative/staff user account visible to administrators.
+type AdminStaffUserDTO struct {
+	UserID      uuid.UUID  `json:"user_id"`
+	FullName    string     `json:"full_name"`
+	Email       string     `json:"email"`
+	Status      string     `json:"status"`
+	Roles       []string   `json:"roles"`
+	LastLoginAt *time.Time `json:"last_login_at,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+}
+
+// ListAdminStaffUsers returns all non-deleted users holding admin, hr, or mentor roles.
+func (s *Service) ListAdminStaffUsers(ctx context.Context) ([]AdminStaffUserDTO, error) {
+	if s.pool == nil {
+		return nil, ErrValidation
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT u.id, u.full_name, u.primary_email, u.status, u.last_login_at, u.created_at,
+		       array_agg(DISTINCT ur.role ORDER BY ur.role)::text[] AS roles
+		FROM pmrg.app_users u
+		JOIN pmrg.user_roles ur ON ur.user_id = u.id AND ur.revoked_at IS NULL
+		WHERE u.deleted_at IS NULL
+		  AND ur.role IN ('admin', 'hr', 'mentor')
+		GROUP BY u.id, u.full_name, u.primary_email, u.status, u.last_login_at, u.created_at
+		ORDER BY u.created_at ASC, u.full_name ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]AdminStaffUserDTO, 0)
+	for rows.Next() {
+		var item AdminStaffUserDTO
+		var lastLogin pgtype.Timestamptz
+		var createdAt pgtype.Timestamptz
+		if err := rows.Scan(&item.UserID, &item.FullName, &item.Email, &item.Status, &lastLogin, &createdAt, &item.Roles); err != nil {
+			return nil, err
+		}
+		if lastLogin.Valid {
+			t := lastLogin.Time.UTC()
+			item.LastLoginAt = &t
+		}
+		item.CreatedAt = createdAt.Time.UTC()
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+// DeleteAdminStaffUser soft-deletes a non-self admin/staff account, preventing deletion of the last active admin.
+func (s *Service) DeleteAdminStaffUser(ctx context.Context, actor AuthenticatedUser, targetUserID uuid.UUID, clientIP, userAgent, reqID string) error {
+	if targetUserID == uuid.Nil {
+		return ErrValidation
+	}
+	if actor.UserID == targetUserID {
+		return ErrSelfActionBlocked
+	}
+	if s.pool == nil {
+		return ErrValidation
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var authSubject pgtype.UUID
+	var primaryEmail string
+	if err := tx.QueryRow(ctx, `
+		SELECT auth_subject, primary_email
+		FROM pmrg.app_users
+		WHERE id = $1 AND deleted_at IS NULL
+		FOR UPDATE
+	`, targetUserID).Scan(&authSubject, &primaryEmail); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+
+	roleRows, err := tx.Query(ctx, `
+		SELECT role
+		FROM pmrg.user_roles
+		WHERE user_id = $1 AND revoked_at IS NULL
+	`, targetUserID)
+	if err != nil {
+		return err
+	}
+	var roles []string
+	hasStaff := false
+	isAdminTarget := false
+	for roleRows.Next() {
+		var r string
+		if scanErr := roleRows.Scan(&r); scanErr != nil {
+			roleRows.Close()
+			return scanErr
+		}
+		roles = append(roles, r)
+		if r == "admin" || r == "hr" || r == "mentor" {
+			hasStaff = true
+		}
+		if r == "admin" {
+			isAdminTarget = true
+		}
+	}
+	if err := roleRows.Err(); err != nil {
+		roleRows.Close()
+		return err
+	}
+	roleRows.Close()
+
+	if !hasStaff {
+		return ErrForbidden
+	}
+
+	if isAdminTarget {
+		var otherActiveAdmins int64
+		if err := tx.QueryRow(ctx, `
+			SELECT COUNT(DISTINCT u.id)
+			FROM pmrg.app_users u
+			JOIN pmrg.user_roles ur ON ur.user_id = u.id AND ur.revoked_at IS NULL
+			WHERE u.deleted_at IS NULL
+			  AND u.status = 'active'
+			  AND ur.role = 'admin'
+			  AND u.id <> $1
+		`, targetUserID).Scan(&otherActiveAdmins); err != nil {
+			return err
+		}
+		if otherActiveAdmins == 0 {
+			return ErrConflict
+		}
+	}
+
+	// Unassign from future open unbooked slots so those slots stay available.
+	_, _ = tx.Exec(ctx, `
+		UPDATE pmrg.interview_slots
+		SET interviewer_user_id = NULL, updated_at = now()
+		WHERE interviewer_user_id = $1 AND booked_count = 0 AND starts_at > now()
+	`, targetUserID)
+
+	if _, err := tx.Exec(ctx, `UPDATE pmrg.user_roles SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, targetUserID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE pmrg.user_sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, targetUserID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM pmrg.user_emails WHERE user_id = $1`, targetUserID); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE pmrg.app_users
+		SET status = 'deleted',
+			deleted_at = now(),
+			tokens_valid_after = date_trunc('second', now()) + interval '1 second',
+			primary_email = 'deleted+' || id::text || '@deleted.invalid',
+			updated_at = now()
+		WHERE id = $1
+	`, targetUserID); err != nil {
+		return err
+	}
+
+	if authSubject.Valid {
+		if err := s.provider.DeleteUser(ctx, uuid.UUID(authSubject.Bytes).String()); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+
+	actorUID := pgtype.UUID{Bytes: actor.UserID, Valid: true}
+	s.writeAudit(ctx, &actorUID, strings.Join(actor.Roles, ","), reqID, clientIP, userAgent, "ADMIN_USER_DELETED", "app_user", targetUserID.String(), map[string]any{
+		"deleted_email": primaryEmail,
+		"roles":         roles,
+	})
 	return nil
 }
 

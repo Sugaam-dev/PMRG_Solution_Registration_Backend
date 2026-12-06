@@ -50,10 +50,12 @@ func RegisterRoutes(v1 chi.Router, svc *Service, idSvc *identity.Service, allowe
 	v1.Group(func(r chi.Router) {
 		r.Use(authMW, csrf, identity.RequireRoles("admin"), identity.RequireMFA_AAL2)
 		r.Post("/admin/interviews/days", handleUpsertInterviewDay(svc))
+		r.Delete("/admin/interviews/days/{dayId}", handleDeleteInterviewDay(svc))
 		r.Post("/admin/interviews/slots", handleCreateInterviewSlot(svc))
 		r.Post("/admin/interviews/slots/bulk", handleBulkCreateSlots(svc))
 		r.Post("/admin/interviews/slots/cleanup", handleCleanupPastSlots(svc))
 		r.Patch("/admin/interviews/slots/{slotId}", handleUpdateInterviewSlot(svc))
+		r.Delete("/admin/interviews/slots/unbooked", handleDeleteAllUnbookedSlots(svc))
 		r.Delete("/admin/interviews/slots/{slotId}", handleDeleteInterviewSlot(svc))
 		r.Post("/admin/bookings/assign", handleAdminAssignSlot(svc))
 		r.Post("/admin/bookings/{bookingId}/reschedule", handleAdminReschedule(svc))
@@ -151,7 +153,11 @@ func handleCandidateBookSlot(svc *Service) http.HandlerFunc {
 	}
 }
 
-func parsePagination(r *http.Request, defaultSize int32) (int32, int32, error) {
+func parsePagination(r *http.Request, defaultSize int32, maxSize ...int32) (int32, int32, error) {
+	limit := int32(100)
+	if len(maxSize) > 0 && maxSize[0] > 0 {
+		limit = maxSize[0]
+	}
 	q := r.URL.Query()
 	page := int32(1)
 	if raw := strings.TrimSpace(q.Get("page")); raw != "" {
@@ -164,7 +170,7 @@ func parsePagination(r *http.Request, defaultSize int32) (int32, int32, error) {
 	pageSize := defaultSize
 	if raw := strings.TrimSpace(q.Get("page_size")); raw != "" {
 		v, err := strconv.Atoi(raw)
-		if err != nil || v < 1 || v > 100 {
+		if err != nil || v < 1 || int32(v) > limit {
 			return 0, 0, ErrValidation
 		}
 		pageSize = int32(v)
@@ -184,9 +190,9 @@ func handleListInterviewerBookings(svc *Service) http.HandlerFunc {
 			}
 			cohortID = &parsed
 		}
-		page, pageSize, err := parsePagination(r, 20)
+		page, pageSize, err := parsePagination(r, 20, 500)
 		if err != nil {
-			httpserver.WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid page or page_size parameter (page >= 1, page_size 1..100)", nil)
+			httpserver.WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid page or page_size parameter (page >= 1, page_size 1..500)", nil)
 			return
 		}
 		res, err := svc.ListInterviewBookingsPaged(r.Context(), actor, cohortID, r.URL.Query().Get("status"), r.URL.Query().Get("scope"), page, pageSize)
@@ -295,9 +301,9 @@ func handleListAdminSlots(svc *Service) http.HandlerFunc {
 			}
 			dayID = &parsed
 		}
-		page, pageSize, err := parsePagination(r, 20)
+		page, pageSize, err := parsePagination(r, 20, 500)
 		if err != nil {
-			httpserver.WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid page or page_size parameter (page >= 1, page_size 1..100)", nil)
+			httpserver.WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid page or page_size parameter (page >= 1, page_size 1..500)", nil)
 			return
 		}
 		res, err := svc.ListAdminInterviewSlotsPaged(r.Context(), cohortID, dayID, r.URL.Query().Get("scope"), page, pageSize)
@@ -381,6 +387,26 @@ func handleDeleteInterviewSlot(svc *Service) http.HandlerFunc {
 	}
 }
 
+func handleDeleteInterviewDay(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, _ := identity.GetAuthenticatedUser(r.Context())
+		dayID, err := uuid.Parse(chi.URLParam(r, "dayId"))
+		if err != nil {
+			httpserver.WriteError(w, r, http.StatusBadRequest, "INVALID_ID", "Invalid dayId", nil)
+			return
+		}
+		deletedSlots, dayDeleted, err := svc.DeleteUnbookedInterviewDay(r.Context(), actor, dayID, r.RemoteAddr, r.UserAgent(), middleware.GetRequestID(r.Context()))
+		if err != nil {
+			writeErr(w, r, err)
+			return
+		}
+		httpserver.WriteJSON(w, http.StatusOK, map[string]any{
+			"deleted_slots": deletedSlots,
+			"day_deleted":   dayDeleted,
+		})
+	}
+}
+
 func handleCleanupPastSlots(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		actor, _ := identity.GetAuthenticatedUser(r.Context())
@@ -402,6 +428,35 @@ func handleCleanupPastSlots(svc *Service) http.HandlerFunc {
 	}
 }
 
+func handleDeleteAllUnbookedSlots(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, _ := identity.GetAuthenticatedUser(r.Context())
+		var cohortID, dayID *uuid.UUID
+		if raw := r.URL.Query().Get("cohort_id"); raw != "" {
+			parsed, err := uuid.Parse(raw)
+			if err != nil {
+				httpserver.WriteError(w, r, http.StatusBadRequest, "INVALID_ID", "Invalid cohort_id", nil)
+				return
+			}
+			cohortID = &parsed
+		}
+		if raw := r.URL.Query().Get("day_id"); raw != "" {
+			parsed, err := uuid.Parse(raw)
+			if err != nil {
+				httpserver.WriteError(w, r, http.StatusBadRequest, "INVALID_ID", "Invalid day_id", nil)
+				return
+			}
+			dayID = &parsed
+		}
+		res, err := svc.DeleteAllUnbookedSlots(r.Context(), actor, cohortID, dayID, r.RemoteAddr, r.UserAgent(), middleware.GetRequestID(r.Context()))
+		if err != nil {
+			writeErr(w, r, err)
+			return
+		}
+		httpserver.WriteJSON(w, http.StatusOK, res)
+	}
+}
+
 func handleListAdminBookings(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		actor, _ := identity.GetAuthenticatedUser(r.Context())
@@ -414,9 +469,9 @@ func handleListAdminBookings(svc *Service) http.HandlerFunc {
 			}
 			cohortID = &parsed
 		}
-		page, pageSize, err := parsePagination(r, 20)
+		page, pageSize, err := parsePagination(r, 20, 500)
 		if err != nil {
-			httpserver.WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid page or page_size parameter (page >= 1, page_size 1..100)", nil)
+			httpserver.WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Invalid page or page_size parameter (page >= 1, page_size 1..500)", nil)
 			return
 		}
 		res, err := svc.ListInterviewBookingsPaged(r.Context(), actor, cohortID, r.URL.Query().Get("status"), r.URL.Query().Get("scope"), page, pageSize)

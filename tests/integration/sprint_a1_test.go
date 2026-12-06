@@ -261,14 +261,14 @@ func TestSprintA1_EndToEndAdmissionWorkflowAndInvariants(t *testing.T) {
 
 	// 3. Registration validations (underage, invalid DOB, privileged role injection, valid, concurrent duplicate).
 	if rec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/register", map[string]any{
-		"full_name": "Minor Candidate", "email": "minor@pmrg.test", "password": "Password!123",
+		"full_name": "Minor Candidate", "email": "minor@pmrg.test", "phone": "+919000000091", "password": "Password!123",
 		"date_of_birth": "2010-01-01", "accepted_terms": true, "accepted_privacy": true,
 	}, nil, nil); rec.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422 for underage registration, got %d", rec.Code)
 	}
 
 	if rec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/register", map[string]any{
-		"full_name": "Role Injector", "email": "injector@pmrg.test", "password": "Password!123",
+		"full_name": "Role Injector", "email": "injector@pmrg.test", "phone": "+919000000092", "password": "Password!123",
 		"date_of_birth": "2000-01-01", "accepted_terms": true, "accepted_privacy": true, "role": "admin",
 	}, nil, nil); rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for privileged role field injection, got %d", rec.Code)
@@ -470,7 +470,7 @@ func TestSprintA1_EndToEndAdmissionWorkflowAndInvariants(t *testing.T) {
 	// Provider outage rollback test on registration
 	provider.SetSimulatedFailure(auth.ErrProviderUnavailable)
 	if rec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/register", map[string]any{
-		"full_name": "Outage User", "email": "outage@pmrg.test", "password": "Password!123",
+		"full_name": "Outage User", "email": "outage@pmrg.test", "phone": "+919000000093", "password": "Password!123",
 		"date_of_birth": "2000-01-01", "accepted_terms": true, "accepted_privacy": true,
 	}, nil, nil); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 on provider outage, got %d", rec.Code)

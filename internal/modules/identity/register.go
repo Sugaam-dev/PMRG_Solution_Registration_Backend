@@ -3,11 +3,14 @@ package identity
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/mail"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -21,7 +24,99 @@ import (
 var (
 	ErrUnderageCandidate = errors.New("candidate must be at least 18 years old")
 	ErrInvalidBirthDate  = errors.New("invalid or future date_of_birth")
+	e164PhonePattern     = regexp.MustCompile(`^\+[1-9]\d{6,14}$`)
+	indiaPhonePattern    = regexp.MustCompile(`^\+91[6-9]\d{9}$`)
 )
+
+// ValidateCandidateFullName checks that fullName contains only letters and spaces (2..150 chars, no digits or special characters).
+func ValidateCandidateFullName(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) < 2 || len(trimmed) > 150 {
+		return fmt.Errorf("%w: full name must be between 2 and 150 characters", ErrValidation)
+	}
+	letterCount := 0
+	for _, r := range trimmed {
+		if unicode.IsLetter(r) {
+			letterCount++
+			continue
+		}
+		if r == ' ' {
+			continue
+		}
+		return fmt.Errorf("%w: full name must contain only letters and spaces (no numbers or special characters)", ErrValidation)
+	}
+	if letterCount < 2 {
+		return fmt.Errorf("%w: full name must contain at least 2 letters", ErrValidation)
+	}
+	return nil
+}
+
+// ValidateCandidateEmail checks standard email formatting and length constraints.
+func ValidateCandidateEmail(raw string) error {
+	normEmail := strings.ToLower(strings.TrimSpace(raw))
+	if normEmail == "" || len(normEmail) > 254 || strings.ContainsAny(normEmail, "<> \t\r\n\x00") {
+		return fmt.Errorf("%w: valid email address is required", ErrValidation)
+	}
+	address, err := mail.ParseAddress(normEmail)
+	if err != nil || address.Address != normEmail {
+		return fmt.Errorf("%w: valid email address is required", ErrValidation)
+	}
+	parts := strings.Split(normEmail, "@")
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return fmt.Errorf("%w: valid email address is required", ErrValidation)
+	}
+	local, domain := parts[0], parts[1]
+	if strings.HasPrefix(local, ".") || strings.HasSuffix(local, ".") || strings.Contains(local, "..") {
+		return fmt.Errorf("%w: valid email address is required", ErrValidation)
+	}
+	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") {
+		return fmt.Errorf("%w: valid email domain is required", ErrValidation)
+	}
+	labels := strings.Split(domain, ".")
+	tld := labels[len(labels)-1]
+	if len(tld) < 2 {
+		return fmt.Errorf("%w: valid email domain is required", ErrValidation)
+	}
+	return nil
+}
+
+// ValidateCandidatePhone checks E.164 formatting and country-specific digit counts.
+func ValidateCandidatePhone(raw string) error {
+	phone := strings.TrimSpace(raw)
+	if !e164PhonePattern.MatchString(phone) {
+		return fmt.Errorf("%w: valid phone number with country code is required", ErrValidation)
+	}
+	if strings.HasPrefix(phone, "+91") && !indiaPhonePattern.MatchString(phone) {
+		return fmt.Errorf("%w: Indian (+91) phone numbers must be 10 digits starting with 6-9", ErrValidation)
+	}
+	return nil
+}
+
+// ValidateCandidatePassword enforces standardized password complexity (8..72 chars, upper, lower, digit, special, no spaces).
+func ValidateCandidatePassword(pw string) error {
+	if len(pw) < 8 || len(pw) > 72 {
+		return fmt.Errorf("%w: password must be between 8 and 72 characters", ErrValidation)
+	}
+	var hasUpper, hasLower, hasDigit, hasSpecial bool
+	for _, r := range pw {
+		switch {
+		case unicode.IsSpace(r):
+			return fmt.Errorf("%w: password must not contain spaces", ErrValidation)
+		case unicode.IsUpper(r):
+			hasUpper = true
+		case unicode.IsLower(r):
+			hasLower = true
+		case unicode.IsDigit(r):
+			hasDigit = true
+		default:
+			hasSpecial = true
+		}
+	}
+	if !hasUpper || !hasLower || !hasDigit || !hasSpecial {
+		return fmt.Errorf("%w: password must include uppercase, lowercase, number, and special character", ErrValidation)
+	}
+	return nil
+}
 
 // CalculateAgeYears computes exact calendar age in completed years as of refDate.
 func CalculateAgeYears(dob, refDate time.Time) int {
@@ -79,12 +174,21 @@ func (s *Service) RegisterCandidate(ctx context.Context, req RegisterCandidateRe
 		clientIP = host
 	}
 	normEmail := strings.ToLower(strings.TrimSpace(req.Email))
-	if address, err := mail.ParseAddress(normEmail); err != nil || address.Address != normEmail || strings.ContainsAny(normEmail, "<> \t\r\n\x00") || len(normEmail) > 254 {
-		return RegisterCandidateResult{}, ErrValidation
+	if err := ValidateCandidateEmail(normEmail); err != nil {
+		return RegisterCandidateResult{}, err
+	}
+	if err := ValidateCandidateFullName(req.FullName); err != nil {
+		return RegisterCandidateResult{}, err
 	}
 	phone := strings.TrimSpace(req.Phone)
-	if len(strings.TrimSpace(req.FullName)) < 2 || len(req.Password) < 8 || len(phone) < 7 || len(phone) > 20 || !req.AcceptedTerms || !req.AcceptedPrivacy {
-		return RegisterCandidateResult{}, ErrValidation
+	if err := ValidateCandidatePhone(phone); err != nil {
+		return RegisterCandidateResult{}, err
+	}
+	if err := ValidateCandidatePassword(req.Password); err != nil {
+		return RegisterCandidateResult{}, err
+	}
+	if !req.AcceptedTerms || !req.AcceptedPrivacy {
+		return RegisterCandidateResult{}, fmt.Errorf("%w: programme terms and privacy policy acceptance are required", ErrValidation)
 	}
 	dob, err := ParseAndValidateAdultDOB(req.DateOfBirth, time.Now().UTC())
 	if err != nil {
@@ -143,7 +247,11 @@ func handleRegister(svc *Service) http.HandlerFunc {
 			case errors.Is(err, ErrInvalidBirthDate):
 				httpserver.WriteError(w, r, http.StatusBadRequest, "INVALID_BIRTH_DATE", "A valid non-future date_of_birth (YYYY-MM-DD) is required", nil)
 			case errors.Is(err, ErrValidation):
-				httpserver.WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", "Valid full_name, email, password (>=8 chars), accepted_terms, and accepted_privacy are required", nil)
+				msg := strings.TrimPrefix(err.Error(), ErrValidation.Error()+": ")
+				if msg == ErrValidation.Error() {
+					msg = "Valid full_name, email, phone, password, accepted_terms, and accepted_privacy are required"
+				}
+				httpserver.WriteError(w, r, http.StatusBadRequest, "VALIDATION_ERROR", msg, nil)
 			case errors.Is(err, ErrEmailAlreadyExists):
 				httpserver.WriteError(w, r, http.StatusConflict, "EMAIL_ALREADY_EXISTS", "An account with this email already exists", nil)
 			case errors.Is(err, auth.ErrProviderUnavailable):

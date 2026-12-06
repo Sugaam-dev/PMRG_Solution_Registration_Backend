@@ -130,7 +130,7 @@ func TestSprintA2_AdminRegistrationManagementAndSecurity(t *testing.T) {
 	// Helper to register & verify candidate
 	registerCandidate := func(name, email string) (string, []*http.Cookie, string) {
 		regRec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/register", map[string]any{
-			"full_name": name, "email": email, "password": "CandPassword!2026",
+			"full_name": name, "email": email, "phone": "+919000000094", "password": "CandPassword!2026",
 			"date_of_birth": "2002-05-10", "accepted_terms": true, "accepted_privacy": true,
 		}, nil, nil)
 		if regRec.Code != http.StatusCreated {

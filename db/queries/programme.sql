@@ -45,7 +45,7 @@ WHERE id = $1;
 -- name: ListCohorts :many
 SELECT id, programme_id, code, name, status, registration_open, max_seats, reserved_seats, confirmed_seats, duration_months, slot_duration_minutes, reservation_duration_hours, starts_on, ends_on, created_at, updated_at
 FROM pmrg.cohorts
-ORDER BY created_at DESC;
+ORDER BY (status = 'open' AND registration_open) DESC, created_at ASC;
 
 -- name: ListOpenCohortsByProgramme :many
 SELECT id, programme_id, code, name, status, registration_open, max_seats, reserved_seats, confirmed_seats, duration_months, slot_duration_minutes, reservation_duration_hours, starts_on, ends_on, created_at, updated_at

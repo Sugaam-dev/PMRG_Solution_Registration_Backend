@@ -55,7 +55,9 @@ func RegisterRoutes(v1 chi.Router, svc *Service) {
 		r.Use(csrf)
 		r.Use(RequireRoles("admin"))
 		r.Use(RequireMFA_AAL2)
+		r.Get("/users", handleListAdminUsers(svc))
 		r.Post("/users", handleCreateAdminUser(svc))
+		r.Delete("/users/{userId}", handleDeleteAdminUser(svc))
 		r.Post("/users/{userId}/roles", handleGrantRole(svc))
 		r.Delete("/users/{userId}/roles/{role}", handleRevokeRole(svc))
 		r.Patch("/users/{userId}/status", handleUpdateUserStatus(svc))
@@ -496,6 +498,37 @@ type createAdminUserRequest struct {
 	Email    string `json:"email"`
 	Password string `json:"password"`
 	Role     string `json:"role"`
+}
+
+func handleListAdminUsers(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		users, err := svc.ListAdminStaffUsers(r.Context())
+		if err != nil {
+			writeServiceErr(w, r, err)
+			return
+		}
+		httpserver.WriteJSON(w, http.StatusOK, map[string]any{"users": users})
+	}
+}
+
+func handleDeleteAdminUser(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		actor, _ := GetAuthenticatedUser(r.Context())
+		targetID, err := uuid.Parse(chi.URLParam(r, "userId"))
+		if err != nil {
+			httpserver.WriteError(w, r, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Invalid userId", nil)
+			return
+		}
+		if err := svc.DeleteAdminStaffUser(r.Context(), actor, targetID, middleware.GetClientIP(r.Context()), r.UserAgent(), middleware.GetRequestID(r.Context())); err != nil {
+			if errors.Is(err, ErrConflict) {
+				httpserver.WriteError(w, r, http.StatusConflict, "LAST_ADMIN_PROTECTED", "Cannot delete the last active administrator account", nil)
+				return
+			}
+			writeServiceErr(w, r, err)
+			return
+		}
+		httpserver.WriteJSON(w, http.StatusOK, map[string]any{"deleted": true, "user_id": targetID})
+	}
 }
 
 func handleCreateAdminUser(svc *Service) http.HandlerFunc {

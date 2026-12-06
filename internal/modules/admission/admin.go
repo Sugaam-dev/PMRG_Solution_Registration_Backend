@@ -3,6 +3,7 @@ package admission
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -710,4 +711,243 @@ func (s *Service) AdminGetRegistrationStats(ctx context.Context, f AdminStatsFil
 			"onboarding":           map[string]any{"available": false, "sprint": "Deferred"},
 		},
 	}, nil
+}
+
+// AdminDeleteCandidate soft-deletes a candidate account, releases booked interview slots and reserved seats,
+// revokes sessions/roles, frees their email for potential future registration, and removes auth credentials.
+func (s *Service) AdminDeleteCandidate(ctx context.Context, actor identity.AuthenticatedUser, userID uuid.UUID, clientIP, userAgent, reqID string) error {
+	if s.pool == nil || userID == uuid.Nil {
+		return ErrValidation
+	}
+	if actor.UserID == userID {
+		return ErrForbidden
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	pgUserID := pgtype.UUID{Bytes: userID, Valid: true}
+	var authSubject pgtype.UUID
+	var primaryEmail string
+	err = tx.QueryRow(ctx, `
+		SELECT auth_subject, primary_email
+		FROM pmrg.app_users
+		WHERE id = $1 AND deleted_at IS NULL
+		FOR UPDATE
+	`, pgUserID).Scan(&authSubject, &primaryEmail)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+
+	roleRows, err := tx.Query(ctx, `
+		SELECT role
+		FROM pmrg.user_roles
+		WHERE user_id = $1 AND revoked_at IS NULL
+	`, pgUserID)
+	if err != nil {
+		return err
+	}
+	hasStudent := false
+	hasStaff := false
+	for roleRows.Next() {
+		var r string
+		if scanErr := roleRows.Scan(&r); scanErr != nil {
+			roleRows.Close()
+			return scanErr
+		}
+		switch r {
+		case "student":
+			hasStudent = true
+		case "admin", "hr", "mentor":
+			hasStaff = true
+		}
+	}
+	if err := roleRows.Err(); err != nil {
+		roleRows.Close()
+		return err
+	}
+	roleRows.Close()
+
+	if !hasStudent || hasStaff {
+		return ErrForbidden
+	}
+
+	enrRows, err := tx.Query(ctx, `
+		SELECT e.id
+		FROM pmrg.enrollments e
+		JOIN pmrg.student_profiles sp ON sp.id = e.student_id
+		WHERE sp.user_id = $1
+		FOR UPDATE OF e
+	`, pgUserID)
+	if err != nil {
+		return err
+	}
+	var enrollmentIDs []pgtype.UUID
+	for enrRows.Next() {
+		var eid pgtype.UUID
+		if scanErr := enrRows.Scan(&eid); scanErr != nil {
+			enrRows.Close()
+			return scanErr
+		}
+		if eid.Valid {
+			enrollmentIDs = append(enrollmentIDs, eid)
+		}
+	}
+	if err := enrRows.Err(); err != nil {
+		enrRows.Close()
+		return err
+	}
+	enrRows.Close()
+
+	if len(enrollmentIDs) > 0 {
+		// Release any active interview slots held by this candidate (and reconcile any
+		// previously-cancelled bookings on those enrollments) so those slots become open again.
+		if _, err := tx.Exec(ctx, `
+			WITH cancelled AS (
+				UPDATE pmrg.interview_bookings
+				SET status = 'cancelled', cancelled_at = COALESCE(cancelled_at, now()), updated_at = now()
+				WHERE enrollment_id = ANY($1::uuid[]) AND status IN ('confirmed', 'completed')
+				RETURNING slot_id
+			),
+			touched_slots AS (
+				SELECT slot_id FROM cancelled
+				UNION
+				SELECT DISTINCT slot_id
+				FROM pmrg.interview_bookings
+				WHERE enrollment_id = ANY($1::uuid[]) AND status = 'cancelled'
+			)
+			UPDATE pmrg.interview_slots s
+			SET booked_count = (
+					SELECT count(*)::int
+					FROM pmrg.interview_bookings b
+					WHERE b.slot_id = s.id AND b.status IN ('confirmed', 'completed')
+				),
+				status = CASE WHEN s.status = 'cancelled' THEN s.status ELSE 'open' END,
+				updated_at = now()
+			FROM touched_slots t
+			WHERE s.id = t.slot_id
+		`, enrollmentIDs); err != nil {
+			return err
+		}
+
+		// Release any reserved/confirmed batch seats held by this candidate.
+		resRows, err := tx.Query(ctx, `
+			SELECT id, cohort_id, status
+			FROM pmrg.cohort_seat_reservations
+			WHERE enrollment_id = ANY($1::uuid[]) AND status IN ('reserved', 'confirmed')
+			FOR UPDATE
+		`, enrollmentIDs)
+		if err != nil {
+			return err
+		}
+		type seatRelease struct {
+			cohortID  pgtype.UUID
+			oldStatus string
+		}
+		var releases []seatRelease
+		for resRows.Next() {
+			var resID, cohID pgtype.UUID
+			var st string
+			if scanErr := resRows.Scan(&resID, &cohID, &st); scanErr != nil {
+				resRows.Close()
+				return scanErr
+			}
+			releases = append(releases, seatRelease{cohortID: cohID, oldStatus: st})
+		}
+		if err := resRows.Err(); err != nil {
+			resRows.Close()
+			return err
+		}
+		resRows.Close()
+
+		if len(releases) > 0 {
+			if _, err := tx.Exec(ctx, `
+				UPDATE pmrg.cohort_seat_reservations
+				SET status = 'released', payment_eligible = false, released_at = now()
+				WHERE enrollment_id = ANY($1::uuid[]) AND status IN ('reserved', 'confirmed')
+			`, enrollmentIDs); err != nil {
+				return err
+			}
+			for _, rel := range releases {
+				col := "reserved_seats"
+				if rel.oldStatus == "confirmed" {
+					col = "confirmed_seats"
+				}
+				if _, err := tx.Exec(ctx, fmt.Sprintf(`
+					UPDATE pmrg.cohorts
+					SET %s = GREATEST(0, %s - 1), updated_at = now()
+					WHERE id = $1
+				`, col, col), rel.cohortID); err != nil {
+					return err
+				}
+			}
+		}
+
+		if _, err := tx.Exec(ctx, `
+			UPDATE pmrg.enrollments
+			SET application_status = 'withdrawn',
+				onboarding_stage = 'withdrawn',
+				interaction_status = CASE
+					WHEN interaction_status IN ('pending', 'slot_selected') THEN 'cancelled'
+					ELSE interaction_status
+				END,
+				withdrawn_at = COALESCE(withdrawn_at, now()),
+				updated_at = now()
+			WHERE id = ANY($1::uuid[])
+		`, enrollmentIDs); err != nil {
+			return err
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE pmrg.stored_files
+		SET upload_status = 'deleted', deleted_at = now()
+		WHERE owner_user_id = $1 AND deleted_at IS NULL
+	`, pgUserID); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE pmrg.user_roles SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, pgUserID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE pmrg.user_sessions SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL`, pgUserID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM pmrg.user_emails WHERE user_id = $1`, pgUserID); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE pmrg.app_users
+		SET status = 'deleted',
+			deleted_at = now(),
+			tokens_valid_after = date_trunc('second', now()) + interval '1 second',
+			primary_email = 'deleted+' || id::text || '@deleted.invalid',
+			updated_at = now()
+		WHERE id = $1
+	`, pgUserID); err != nil {
+		return err
+	}
+
+	if authSubject.Valid {
+		if err := s.idSvc.DeleteAuthSubject(ctx, uuid.UUID(authSubject.Bytes).String()); err != nil {
+			return err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+
+	s.idSvc.WriteAudit(ctx, actor, reqID, clientIP, userAgent, "ADMIN_CANDIDATE_DELETED", "app_user", userID.String(), map[string]any{
+		"deleted_email":    primaryEmail,
+		"enrollments_count": len(enrollmentIDs),
+	})
+	return nil
 }
