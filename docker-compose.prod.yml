@@ -1,0 +1,71 @@
+# PMRG Solution Backend — VPS Production Stack (Hosted Supabase)
+# Usage:
+#   1. cp .env.vps.example .env.production  (fill in Supabase & production secrets)
+#   2. docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+#
+# Optional one-off migration against Supabase (run only when intentionally applying migrations):
+#   docker compose -f docker-compose.prod.yml --env-file .env.production --profile migrate run --rm migrate
+#
+# By default, the API binds to 127.0.0.1:8080 for reverse-proxy TLS termination
+# (Nginx / Caddy / Traefik). Set API_BIND_ADDR=0.0.0.0 only if exposing directly.
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: pmrg-backend:latest
+    container_name: pmrg-api-prod
+    restart: unless-stopped
+    env_file:
+      - ${ENV_FILE:-.env.production}
+    environment:
+      HTTP_HOST: 0.0.0.0
+      HTTP_PORT: 8080
+    ports:
+      - "${API_BIND_ADDR:-127.0.0.1}:${HOST_HTTP_PORT:-8080}:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ready >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - pmrg_net
+
+  migrate:
+    image: migrate/migrate:v4.19.1
+    container_name: pmrg-migrate-prod
+    profiles: ["migrate"]
+    restart: "no"
+    volumes:
+      - ./migrations:/migrations:ro
+    command:
+      - -path=/migrations
+      - -database=${MIGRATION_DATABASE_URL:-}
+      - up
+    networks:
+      - pmrg_net
+
+  clamav:
+    image: clamav/clamav:1.4
+    container_name: pmrg-clamav-prod
+    profiles: ["security"]
+    restart: unless-stopped
+    volumes:
+      - pmrg_clamav_db:/var/lib/clamav
+    healthcheck:
+      test: ["CMD-SHELL", "clamdcheck.sh"]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 60s
+    networks:
+      - pmrg_net
+
+volumes:
+  pmrg_clamav_db:
+
+networks:
+  pmrg_net:
+    driver: bridge

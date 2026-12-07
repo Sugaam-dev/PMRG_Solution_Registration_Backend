@@ -1,2 +1,6 @@
-
 .env
+.env.*
+!.env.example
+!.env.production.example
+!.env.supabase.example
+!.env.vps.example
