@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jackc/pgx/v5"
 )
 
 var (
@@ -73,6 +74,32 @@ type Provider interface {
 // verification is driven transactionally by the identity service.
 type RegistrationConfirmer interface {
 	ConfirmRegistration(ctx context.Context, email, authSubject string) (SessionTokens, error)
+}
+
+// PendingPasswordUpdater lets identity update the password of an unverified
+// account when a candidate re-submits registration before verifying their email.
+type PendingPasswordUpdater interface {
+	UpdatePendingPassword(ctx context.Context, authSubject, newPassword string) error
+}
+
+// TxPendingPasswordUpdater updates an unverified account's password within an existing pgx transaction.
+type TxPendingPasswordUpdater interface {
+	UpdatePendingPasswordTx(ctx context.Context, tx pgx.Tx, authSubject, newPassword string) error
+}
+
+// CurrentPasswordVerifier verifies a logged-in user's existing password before an in-session change.
+type CurrentPasswordVerifier interface {
+	VerifyCurrentPassword(ctx context.Context, accessToken, currentPassword string) error
+}
+
+// TxPasswordResetUpdater updates a verified account's password hash within a transaction and revokes refresh tokens.
+type TxPasswordResetUpdater interface {
+	SetPasswordBySubjectTx(ctx context.Context, tx pgx.Tx, authSubject, newPassword string) error
+}
+
+// PasswordResetUpdater updates an account's password hash by subject and revokes refresh tokens.
+type PasswordResetUpdater interface {
+	SetPasswordBySubject(ctx context.Context, authSubject, newPassword string) error
 }
 
 // AAL2Upgrader upgrades an authenticated aal1 session to aal2 after email OTP verification.

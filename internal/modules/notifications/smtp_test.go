@@ -250,3 +250,32 @@ func TestPlaintextSMTPRoutes(t *testing.T) {
 		t.Fatal("plaintext SMTP destination policy differs from loopback and private Docker Mailpit")
 	}
 }
+
+func TestPrepareEmailPasswordResetOTP(t *testing.T) {
+	var id [16]byte
+	id[0] = 7
+	secret := "test-otp-secret"
+	cfg := config.SMTPConfig{OTPSecret: secret}
+	row := db.ClaimEmailNotificationRow{
+		PrimaryEmail: "student@example.com",
+		EventType:    "password_reset_otp",
+	}
+	row.ID.Bytes = id
+	row.ID.Valid = true
+
+	to, prepared, failure := prepareEmail(cfg, row)
+	if failure.code != "" || to.Address != "student@example.com" {
+		t.Fatalf("expected password_reset_otp prepareEmail to succeed, got failure=%+v to=%+v", failure, to)
+	}
+	expectedCode := PasswordResetCode(secret, id)
+	if len(expectedCode) != 6 || expectedCode == RegistrationCode(secret, id) {
+		t.Fatalf("expected distinct 6-digit password reset code, got %q", expectedCode)
+	}
+	if !strings.Contains(prepared.Body, expectedCode) {
+		t.Fatalf("prepared email body did not include password reset code %q", expectedCode)
+	}
+	rendered := renderEmailHTML(prepared)
+	if !strings.Contains(rendered, expectedCode) || !strings.Contains(rendered, "Password Recovery") {
+		t.Fatal("rendered HTML email missing password reset OTP block or theme badge")
+	}
+}

@@ -222,6 +222,43 @@ func (p *PostgresProvider) ConfirmRegistration(ctx context.Context, email, authS
 	return p.issueSession(ctx, subUUID, strings.ToLower(strings.TrimSpace(email)), "aal1")
 }
 
+type sqlExecer interface {
+	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
+}
+
+func updatePendingPasswordWithExec(ctx context.Context, exec sqlExecer, authSubject, newPassword string) error {
+	sub, err := uuid.Parse(authSubject)
+	if err != nil || strings.TrimSpace(newPassword) == "" {
+		return ErrInvalidCredentials
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return ErrProviderUnavailable
+	}
+	tag, err := exec.Exec(ctx, `
+		UPDATE pmrg.local_auth_credentials
+		SET password_hash = $2, updated_at = now()
+		WHERE auth_subject = $1 AND email_verified = false
+	`, pgtype.UUID{Bytes: sub, Valid: true}, string(hash))
+	if err != nil {
+		return ErrProviderUnavailable
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrUserAlreadyExists
+	}
+	return nil
+}
+
+// UpdatePendingPassword updates the password hash only while the credential remains unverified.
+func (p *PostgresProvider) UpdatePendingPassword(ctx context.Context, authSubject, newPassword string) error {
+	return updatePendingPasswordWithExec(ctx, p.pool, authSubject, newPassword)
+}
+
+// UpdatePendingPasswordTx updates the password hash inside an existing transaction while unverified.
+func (p *PostgresProvider) UpdatePendingPasswordTx(ctx context.Context, tx pgx.Tx, authSubject, newPassword string) error {
+	return updatePendingPasswordWithExec(ctx, tx, authSubject, newPassword)
+}
+
 func (p *PostgresProvider) UpgradeToAAL2(ctx context.Context, accessToken string) (SessionTokens, error) {
 	claims, err := p.verifier.Verify(accessToken)
 	if err != nil {
@@ -243,6 +280,66 @@ func (p *PostgresProvider) ForgotPassword(_ context.Context, _ string) error {
 	return nil
 }
 
+// VerifyCurrentPassword checks that currentPassword matches the stored bcrypt hash for accessToken's subject.
+func (p *PostgresProvider) VerifyCurrentPassword(ctx context.Context, accessToken, currentPassword string) error {
+	if strings.TrimSpace(currentPassword) == "" {
+		return ErrInvalidCredentials
+	}
+	claims, err := p.verifier.Verify(accessToken)
+	if err != nil {
+		return ErrUnauthorized
+	}
+	sub, err := uuid.Parse(claims.Subject)
+	if err != nil {
+		return ErrUnauthorized
+	}
+	cred, err := p.queries.GetLocalAuthCredentialBySubject(ctx, pgtype.UUID{Bytes: sub, Valid: true})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrUnauthorized
+	}
+	if err != nil {
+		return ErrProviderUnavailable
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(cred.PasswordHash), []byte(currentPassword)); err != nil {
+		return ErrInvalidCredentials
+	}
+	return nil
+}
+
+func (p *PostgresProvider) setPasswordBySubjectWithQueries(ctx context.Context, q *db.Queries, sub uuid.UUID, newPassword string) error {
+	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return ErrProviderUnavailable
+	}
+	subUUID := pgtype.UUID{Bytes: sub, Valid: true}
+	if err := q.UpdateLocalAuthPasswordHash(ctx, db.UpdateLocalAuthPasswordHashParams{
+		AuthSubject:  subUUID,
+		PasswordHash: string(hash),
+	}); err != nil {
+		return ErrProviderUnavailable
+	}
+	_ = q.RevokeLocalAuthRefreshTokensBySubject(ctx, subUUID)
+	return nil
+}
+
+// SetPasswordBySubject updates the password hash by auth_subject and revokes refresh tokens.
+func (p *PostgresProvider) SetPasswordBySubject(ctx context.Context, authSubject, newPassword string) error {
+	sub, err := uuid.Parse(authSubject)
+	if err != nil {
+		return ErrUnauthorized
+	}
+	return p.setPasswordBySubjectWithQueries(ctx, p.queries, sub, newPassword)
+}
+
+// SetPasswordBySubjectTx updates the password hash by auth_subject inside tx and revokes refresh tokens.
+func (p *PostgresProvider) SetPasswordBySubjectTx(ctx context.Context, tx pgx.Tx, authSubject, newPassword string) error {
+	sub, err := uuid.Parse(authSubject)
+	if err != nil {
+		return ErrUnauthorized
+	}
+	return p.setPasswordBySubjectWithQueries(ctx, p.queries.WithTx(tx), sub, newPassword)
+}
+
 func (p *PostgresProvider) ResetPassword(ctx context.Context, accessToken, newPassword string) error {
 	claims, err := p.verifier.Verify(accessToken)
 	if err != nil {
@@ -252,19 +349,7 @@ func (p *PostgresProvider) ResetPassword(ctx context.Context, accessToken, newPa
 	if err != nil {
 		return ErrUnauthorized
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
-	if err != nil {
-		return ErrProviderUnavailable
-	}
-	subUUID := pgtype.UUID{Bytes: sub, Valid: true}
-	if err := p.queries.UpdateLocalAuthPasswordHash(ctx, db.UpdateLocalAuthPasswordHashParams{
-		AuthSubject:  subUUID,
-		PasswordHash: string(hash),
-	}); err != nil {
-		return ErrProviderUnavailable
-	}
-	_ = p.queries.RevokeLocalAuthRefreshTokensBySubject(ctx, subUUID)
-	return nil
+	return p.setPasswordBySubjectWithQueries(ctx, p.queries, sub, newPassword)
 }
 
 func (p *PostgresProvider) GetUser(ctx context.Context, accessToken string) (ProviderUser, error) {

@@ -26,6 +26,14 @@ func themeForEvent(eventType, title string) emailTheme {
 			Heading:    "Verify Your PMRG Solution Account",
 			FooterNote: "This verification code expires in 10 minutes. If you did not register on PMRG Solution, you can safely ignore this email.",
 		}
+	case eventType == "password_reset_otp":
+		return emailTheme{
+			Badge:      "Password Recovery",
+			BadgeBg:    "#0ea5e9",
+			BadgeColor: "#ffffff",
+			Heading:    "Reset Your PMRG Solution Password",
+			FooterNote: "This verification code expires in 10 minutes. If you did not request a password reset, you can safely ignore this email.",
+		}
 	case eventType == "admin_mfa_otp":
 		return emailTheme{
 			Badge:      "Admin Security",
@@ -114,7 +122,7 @@ func renderEmailHTML(message db.ClaimEmailNotificationRow) string {
 	message.Title = sanitizeHeaderText(message.Title)
 	theme := themeForEvent(message.EventType, message.Title)
 	otpCode := ""
-	if message.EventType == "registration_verification" || message.EventType == "admin_mfa_otp" {
+	if message.EventType == "registration_verification" || message.EventType == "admin_mfa_otp" || message.EventType == "password_reset_otp" {
 		otpCode = extractOTPCode(message.Body)
 	}
 

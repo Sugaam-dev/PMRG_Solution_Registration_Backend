@@ -2141,7 +2141,12 @@ func (s *Service) GetCandidateInterviewStatus(ctx context.Context, actor identit
 		},
 	}
 	if notifs, err := s.queries.ListUserNotifications(ctx, toPGUUID(actor.UserID)); err == nil && notifs != nil {
-		resp.Notifications = notifs
+		for _, n := range notifs {
+			if n.EventType == "admin_mfa_otp" || n.EventType == "password_reset_otp" {
+				continue
+			}
+			resp.Notifications = append(resp.Notifications, n)
+		}
 	}
 
 	profile, err := s.queries.GetStudentProfileByUserID(ctx, toPGUUID(actor.UserID))

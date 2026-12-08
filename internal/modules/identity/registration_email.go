@@ -23,6 +23,17 @@ func queueRegistrationCode(ctx context.Context, q *db.Queries, userID pgtype.UUI
 	})
 }
 
+func replaceRegistrationCode(ctx context.Context, tx pgx.Tx, q *db.Queries, userID, prevEventID pgtype.UUID) error {
+	if err := queueRegistrationCode(ctx, q, userID); err != nil {
+		return err
+	}
+	if prevEventID.Valid {
+		// Remove superseded unsent event so stale pending outbox rows don't accumulate.
+		_, _ = tx.Exec(ctx, `DELETE FROM pmrg.outbox_events WHERE id = $1 AND status = 'pending'`, prevEventID)
+	}
+	return nil
+}
+
 func (s *Service) resendRegistrationCode(ctx context.Context, email string) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		q := s.queries.WithTx(tx)
@@ -40,7 +51,7 @@ func (s *Service) resendRegistrationCode(ctx context.Context, email string) erro
 		if challenge.Cooldown || challenge.ConsumedAt.Valid {
 			return nil
 		}
-		return queueRegistrationCode(ctx, q, user.ID)
+		return replaceRegistrationCode(ctx, tx, q, user.ID, challenge.EventID)
 	})
 }
 

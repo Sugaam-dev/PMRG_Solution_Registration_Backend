@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/pmrg-solution/pmrg-backend/internal/modules/identity/auth"
@@ -166,9 +167,145 @@ type RegisterCandidateResult struct {
 	Email                string    `json:"email"`
 	Role                 string    `json:"role"`
 	VerificationRequired bool      `json:"verification_required"`
+	OTPSent              bool      `json:"otp_sent"`
+}
+
+// isEligiblePendingStudentReregistration ensures only unverified, non-deleted, student-only
+// accounts with an unverified email can be refreshed when re-submitting registration.
+func isEligiblePendingStudentReregistration(status string, deletedAtValid, hasVerifiedEmail, authSubjectValid bool, roles []string) bool {
+	if deletedAtValid || hasVerifiedEmail || !authSubjectValid || status != "pending_verification" {
+		return false
+	}
+	return len(roles) == 1 && roles[0] == "student"
+}
+
+func (s *Service) tryReregisterPendingCandidate(
+	ctx context.Context,
+	normEmail string,
+	req RegisterCandidateRequest,
+	dob time.Time,
+	clientIP, userAgent, reqID string,
+) (*RegisterCandidateResult, error) {
+	if s.pool == nil {
+		return nil, nil
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	qtx := s.queries.WithTx(tx)
+
+	var (
+		userID           pgtype.UUID
+		authSubject      pgtype.UUID
+		primaryEmail     string
+		status           string
+		deletedAt        pgtype.Timestamptz
+		roles            []string
+		hasVerifiedEmail bool
+	)
+	err = tx.QueryRow(ctx, `
+		SELECT u.id,
+		       u.auth_subject,
+		       u.primary_email,
+		       u.status,
+		       u.deleted_at,
+		       COALESCE(ARRAY(
+		           SELECT ur.role
+		           FROM pmrg.user_roles ur
+		           WHERE ur.user_id = u.id AND ur.revoked_at IS NULL
+		       ), '{}') AS roles,
+		       EXISTS (
+		           SELECT 1
+		           FROM pmrg.user_emails ue
+		           WHERE ue.user_id = u.id AND ue.verified_at IS NOT NULL
+		       ) AS has_verified_email
+		FROM pmrg.app_users u
+		WHERE u.primary_email = $1
+		   OR EXISTS (
+		       SELECT 1 FROM pmrg.user_emails ue
+		       WHERE ue.user_id = u.id AND ue.email = $1
+		   )
+		LIMIT 1
+		FOR UPDATE OF u
+	`, normEmail).Scan(&userID, &authSubject, &primaryEmail, &status, &deletedAt, &roles, &hasVerifiedEmail)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	if !isEligiblePendingStudentReregistration(status, deletedAt.Valid, hasVerifiedEmail, authSubject.Valid, roles) {
+		return nil, ErrEmailAlreadyExists
+	}
+	txUpdater, hasTxUpdater := s.provider.(auth.TxPendingPasswordUpdater)
+	updater, hasUpdater := s.provider.(auth.PendingPasswordUpdater)
+	if !hasTxUpdater && !hasUpdater {
+		return nil, ErrEmailAlreadyExists
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE pmrg.app_users
+		SET full_name = $2,
+		    phone = $3,
+		    date_of_birth = $4,
+		    updated_at = now()
+		WHERE id = $1 AND status = 'pending_verification' AND deleted_at IS NULL
+	`, userID, strings.TrimSpace(req.FullName), pgtype.Text{String: strings.TrimSpace(req.Phone), Valid: strings.TrimSpace(req.Phone) != ""}, pgtype.Date{Time: dob, Valid: true}); err != nil {
+		return nil, err
+	}
+
+	otpSent := false
+	if s.localRegistrationEmail() {
+		challenge, cErr := qtx.GetRegistrationVerification(ctx, userID)
+		shouldQueue := errors.Is(cErr, pgx.ErrNoRows)
+		if cErr == nil {
+			shouldQueue = !challenge.Cooldown || challenge.Expired || challenge.ConsumedAt.Valid || challenge.FailedAttempts >= 5
+		} else if !errors.Is(cErr, pgx.ErrNoRows) {
+			return nil, cErr
+		}
+		if shouldQueue {
+			if err := replaceRegistrationCode(ctx, tx, qtx, userID, challenge.EventID); err != nil {
+				return nil, err
+			}
+			otpSent = true
+		}
+	}
+
+	var pwErr error
+	if hasTxUpdater {
+		pwErr = txUpdater.UpdatePendingPasswordTx(ctx, tx, uuid.UUID(authSubject.Bytes).String(), req.Password)
+	} else {
+		pwErr = updater.UpdatePendingPassword(ctx, uuid.UUID(authSubject.Bytes).String(), req.Password)
+	}
+	if pwErr != nil {
+		if errors.Is(pwErr, auth.ErrUserAlreadyExists) {
+			return nil, ErrEmailAlreadyExists
+		}
+		return nil, pwErr
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+
+	uid := userID
+	s.writeAudit(ctx, &uid, "student", reqID, clientIP, userAgent, "PENDING_REGISTRATION_REFRESHED", "app_user", uuid.UUID(userID.Bytes).String(), nil)
+	return &RegisterCandidateResult{
+		UserID:               uuid.UUID(userID.Bytes),
+		Email:                primaryEmail,
+		Role:                 "student",
+		VerificationRequired: true,
+		OTPSent:              otpSent,
+	}, nil
 }
 
 // RegisterCandidate provisions a new unverified student identity and records required consents.
+// If the email belongs to an unverified pending student, it refreshes their pending details
+// and re-issues an OTP challenge so they can complete verification without hitting a conflict.
 func (s *Service) RegisterCandidate(ctx context.Context, req RegisterCandidateRequest, clientIP, userAgent, reqID string) (RegisterCandidateResult, error) {
 	if host, _, err := net.SplitHostPort(strings.TrimSpace(clientIP)); err == nil && host != "" {
 		clientIP = host
@@ -193,6 +330,12 @@ func (s *Service) RegisterCandidate(ctx context.Context, req RegisterCandidateRe
 	dob, err := ParseAndValidateAdultDOB(req.DateOfBirth, time.Now().UTC())
 	if err != nil {
 		return RegisterCandidateResult{}, err
+	}
+
+	if refreshed, err := s.tryReregisterPendingCandidate(ctx, normEmail, req, dob, clientIP, userAgent, reqID); err != nil {
+		return RegisterCandidateResult{}, err
+	} else if refreshed != nil {
+		return *refreshed, nil
 	}
 
 	user, err := s.provisionIdentity(ctx, ProvisionIdentityRequest{
@@ -229,6 +372,7 @@ func (s *Service) RegisterCandidate(ctx context.Context, req RegisterCandidateRe
 		Email:                user.PrimaryEmail,
 		Role:                 "student",
 		VerificationRequired: true,
+		OTPSent:              true,
 	}, nil
 }
 

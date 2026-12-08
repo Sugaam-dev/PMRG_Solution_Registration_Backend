@@ -341,13 +341,34 @@ func (s *Service) ResendVerification(ctx context.Context, email string) error {
 }
 
 func (s *Service) ForgotPassword(ctx context.Context, email string) error {
-	_ = s.provider.ForgotPassword(ctx, strings.ToLower(strings.TrimSpace(email)))
+	normEmail := strings.ToLower(strings.TrimSpace(email))
+	if s.localPasswordResetEnabled() {
+		_ = s.requestPasswordResetOTP(ctx, normEmail)
+		return nil
+	}
+	_ = s.provider.ForgotPassword(ctx, normEmail)
 	return nil
 }
 
-func (s *Service) ResetPassword(ctx context.Context, actor AuthenticatedUser, accessToken, newPassword, clientIP, userAgent, reqID string) error {
-	if len(newPassword) < 8 {
-		return fmt.Errorf("%w: password must be at least 8 characters", ErrValidation)
+// ConfirmForgotPassword validates the 6-digit password-reset OTP and updates the user's password.
+func (s *Service) ConfirmForgotPassword(ctx context.Context, email, token, newPassword, clientIP, userAgent, reqID string) error {
+	return s.confirmPasswordResetWithOTP(ctx, email, token, newPassword, clientIP, userAgent, reqID)
+}
+
+func (s *Service) ResetPassword(ctx context.Context, actor AuthenticatedUser, accessToken, currentPassword, newPassword, clientIP, userAgent, reqID string) error {
+	if err := ValidateCandidatePassword(newPassword); err != nil {
+		return err
+	}
+	if verifier, ok := s.provider.(auth.CurrentPasswordVerifier); ok {
+		if strings.TrimSpace(currentPassword) == "" {
+			return fmt.Errorf("%w: current password is required", ErrValidation)
+		}
+		if err := verifier.VerifyCurrentPassword(ctx, accessToken, currentPassword); err != nil {
+			return err
+		}
+		if currentPassword == newPassword {
+			return fmt.Errorf("%w: new password must be different from your current password", ErrValidation)
+		}
 	}
 	if err := s.provider.ResetPassword(ctx, accessToken, newPassword); err != nil {
 		return err

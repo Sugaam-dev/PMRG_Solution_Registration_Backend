@@ -29,6 +29,7 @@ func RegisterRoutes(v1 chi.Router, svc *Service) {
 		r.With(rl.Middleware).Post("/verify-email", handleVerifyEmail(svc))
 		r.With(rl.Middleware).Post("/resend-verification", handleResendVerification(svc))
 		r.With(rl.Middleware).Post("/forgot-password", handleForgotPassword(svc))
+		r.With(rl.Middleware).Post("/forgot-password/confirm", handleConfirmForgotPassword(svc))
 
 		r.Group(func(authed chi.Router) {
 			authed.Use(authMW)
@@ -289,22 +290,56 @@ func handleForgotPassword(svc *Service) http.HandlerFunc {
 	}
 }
 
+func handleConfirmForgotPassword(svc *Service) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Email       string `json:"email"`
+			Token       string `json:"token"`
+			NewPassword string `json:"new_password"`
+		}
+		if err := decodeJSON(r, &req); err != nil || strings.TrimSpace(req.Email) == "" || strings.TrimSpace(req.Token) == "" || req.NewPassword == "" {
+			httpserver.WriteError(w, r, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Email, verification code, and new password are required", nil)
+			return
+		}
+		if err := svc.ConfirmForgotPassword(r.Context(), req.Email, req.Token, req.NewPassword, middleware.GetClientIP(r.Context()), r.UserAgent(), middleware.GetRequestID(r.Context())); err != nil {
+			switch {
+			case errors.Is(err, ErrValidation):
+				msg := strings.TrimPrefix(err.Error(), ErrValidation.Error()+": ")
+				httpserver.WriteError(w, r, http.StatusUnprocessableEntity, "VALIDATION_ERROR", msg, nil)
+			case errors.Is(err, auth.ErrInvalidOTP):
+				httpserver.WriteError(w, r, http.StatusBadRequest, "INVALID_OTP", "Invalid or expired password reset code", nil)
+			case errors.Is(err, auth.ErrProviderUnavailable):
+				httpserver.WriteError(w, r, http.StatusServiceUnavailable, "AUTH_PROVIDER_UNAVAILABLE", "Password recovery service unavailable", nil)
+			default:
+				httpserver.WriteError(w, r, http.StatusInternalServerError, "INTERNAL_ERROR", "Unable to reset password", nil)
+			}
+			return
+		}
+		httpserver.WriteJSON(w, http.StatusOK, map[string]bool{"reset": true})
+	}
+}
+
 func handleResetPassword(svc *Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		actor, _ := GetAuthenticatedUser(r.Context())
 		var req struct {
-			NewPassword string `json:"new_password"`
+			CurrentPassword string `json:"current_password"`
+			NewPassword     string `json:"new_password"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			httpserver.WriteError(w, r, http.StatusUnprocessableEntity, "VALIDATION_ERROR", "Invalid request payload", nil)
 			return
 		}
-		if err := svc.ResetPassword(r.Context(), actor, GetAccessToken(r.Context()), req.NewPassword, middleware.GetClientIP(r.Context()), r.UserAgent(), middleware.GetRequestID(r.Context())); err != nil {
-			if errors.Is(err, ErrValidation) {
-				httpserver.WriteError(w, r, http.StatusUnprocessableEntity, "VALIDATION_ERROR", err.Error(), nil)
-				return
+		if err := svc.ResetPassword(r.Context(), actor, GetAccessToken(r.Context()), req.CurrentPassword, req.NewPassword, middleware.GetClientIP(r.Context()), r.UserAgent(), middleware.GetRequestID(r.Context())); err != nil {
+			switch {
+			case errors.Is(err, ErrValidation):
+				msg := strings.TrimPrefix(err.Error(), ErrValidation.Error()+": ")
+				httpserver.WriteError(w, r, http.StatusUnprocessableEntity, "VALIDATION_ERROR", msg, nil)
+			case errors.Is(err, auth.ErrInvalidCredentials):
+				httpserver.WriteError(w, r, http.StatusUnauthorized, "INVALID_CREDENTIALS", "Current password is incorrect", nil)
+			default:
+				httpserver.WriteError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Failed to update password", nil)
 			}
-			httpserver.WriteError(w, r, http.StatusUnauthorized, "UNAUTHORIZED", "Failed to reset password", nil)
 			return
 		}
 		clearSessionCookies(w, svc)

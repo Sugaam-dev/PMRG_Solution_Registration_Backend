@@ -180,10 +180,59 @@ func (p *LocalTestProvider) ConfirmRegistration(_ context.Context, email, subjec
 	return tokens, err
 }
 
+// UpdatePendingPassword updates the password for an unverified in-memory test user.
+func (p *LocalTestProvider) UpdatePendingPassword(_ context.Context, authSubject, newPassword string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.injectedErr != nil {
+		return p.injectedErr
+	}
+	u, ok := p.usersBySub[authSubject]
+	if !ok || u.EmailVerified {
+		return ErrUserAlreadyExists
+	}
+	u.Password = newPassword
+	return nil
+}
+
 func (p *LocalTestProvider) ForgotPassword(_ context.Context, _ string) error {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.injectedErr
+}
+
+func (p *LocalTestProvider) VerifyCurrentPassword(_ context.Context, accessToken, currentPassword string) error {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.injectedErr != nil {
+		return p.injectedErr
+	}
+	claims, err := NewJWTVerifier(p.issuer, p.audience, p.KeyFunc()).Verify(accessToken)
+	if err != nil {
+		return ErrUnauthorized
+	}
+	u, ok := p.usersBySub[claims.Subject]
+	if !ok {
+		return ErrUnauthorized
+	}
+	if u.Password != currentPassword {
+		return ErrInvalidCredentials
+	}
+	return nil
+}
+
+func (p *LocalTestProvider) SetPasswordBySubject(_ context.Context, authSubject, newPassword string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.injectedErr != nil {
+		return p.injectedErr
+	}
+	u, ok := p.usersBySub[authSubject]
+	if !ok {
+		return ErrUnauthorized
+	}
+	u.Password = newPassword
+	return nil
 }
 
 func (p *LocalTestProvider) ResetPassword(_ context.Context, accessToken, newPassword string) error {

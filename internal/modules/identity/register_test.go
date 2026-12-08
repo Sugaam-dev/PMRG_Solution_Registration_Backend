@@ -100,3 +100,33 @@ func TestCandidateRegistrationValidators(t *testing.T) {
 		}
 	})
 }
+
+func TestIsEligiblePendingStudentReregistration(t *testing.T) {
+	cases := []struct {
+		name             string
+		status           string
+		deletedAtValid   bool
+		hasVerifiedEmail bool
+		authSubjectValid bool
+		roles            []string
+		want             bool
+	}{
+		{"pending_student_allowed", "pending_verification", false, false, true, []string{"student"}, true},
+		{"active_user_blocked", "active", false, false, true, []string{"student"}, false},
+		{"suspended_user_blocked", "suspended", false, false, true, []string{"student"}, false},
+		{"deleted_user_blocked", "pending_verification", true, false, true, []string{"student"}, false},
+		{"verified_email_blocked", "pending_verification", false, true, true, []string{"student"}, false},
+		{"missing_auth_subject_blocked", "pending_verification", false, false, false, []string{"student"}, false},
+		{"admin_role_blocked", "pending_verification", false, false, true, []string{"admin"}, false},
+		{"multi_role_blocked", "pending_verification", false, false, true, []string{"student", "mentor"}, false},
+		{"empty_roles_blocked", "pending_verification", false, false, true, nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := isEligiblePendingStudentReregistration(tc.status, tc.deletedAtValid, tc.hasVerifiedEmail, tc.authSubjectValid, tc.roles)
+			if got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

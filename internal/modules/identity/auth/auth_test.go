@@ -299,5 +299,74 @@ func TestSupabaseProvider_Contract(t *testing.T) {
 	}
 }
 
+func TestLocalTestProviderUpdatePendingPassword(t *testing.T) {
+	ctx := context.Background()
+	lp, err := NewLocalTestProvider("local-test", "authenticated", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("new local test provider: %v", err)
+	}
+
+	pending, err := lp.CreateUser(ctx, CreateProviderUserRequest{
+		Email:        "pending@example.com",
+		Password:     "OldPass!123",
+		EmailConfirm: false,
+		FullName:     "Pending User",
+	})
+	if err != nil {
+		t.Fatalf("create pending user: %v", err)
+	}
+
+	if err := lp.UpdatePendingPassword(ctx, pending.AuthSubject, "NewPass!456"); err != nil {
+		t.Fatalf("expected pending password update to succeed, got %v", err)
+	}
+	if _, err := lp.ConfirmRegistration(ctx, "pending@example.com", pending.AuthSubject); err != nil {
+		t.Fatalf("confirm registration: %v", err)
+	}
+	if _, err := lp.Login(ctx, "pending@example.com", "NewPass!456"); err != nil {
+		t.Fatalf("expected login with updated password to succeed, got %v", err)
+	}
+	if err := lp.UpdatePendingPassword(ctx, pending.AuthSubject, "Tamper!789"); !errors.Is(err, ErrUserAlreadyExists) {
+		t.Fatalf("expected verified user pending update to return ErrUserAlreadyExists, got %v", err)
+	}
+}
+
+func TestLocalTestProviderVerifyCurrentAndSetPassword(t *testing.T) {
+	ctx := context.Background()
+	lp, err := NewLocalTestProvider("local-test", "authenticated", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("new local test provider: %v", err)
+	}
+
+	user, err := lp.CreateUser(ctx, CreateProviderUserRequest{
+		Email:        "user@example.com",
+		Password:     "OldPass!123",
+		EmailConfirm: true,
+		FullName:     "Verified User",
+	})
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	toks, err := lp.Login(ctx, "user@example.com", "OldPass!123")
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+
+	if err := lp.VerifyCurrentPassword(ctx, toks.AccessToken, "WrongPass!1"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials on wrong current password, got %v", err)
+	}
+	if err := lp.VerifyCurrentPassword(ctx, toks.AccessToken, "OldPass!123"); err != nil {
+		t.Fatalf("expected valid current password verification to pass, got %v", err)
+	}
+	if err := lp.SetPasswordBySubject(ctx, user.AuthSubject, "ResetPass!456"); err != nil {
+		t.Fatalf("set password by subject: %v", err)
+	}
+	if _, err := lp.Login(ctx, "user@example.com", "OldPass!123"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatal("expected old password login to fail after password reset")
+	}
+	if _, err := lp.Login(ctx, "user@example.com", "ResetPass!456"); err != nil {
+		t.Fatalf("expected login with reset password to succeed, got %v", err)
+	}
+}
+
 // Keep math/big referenced cleanly across Go versions.
 var _ = big.NewInt

@@ -45,12 +45,21 @@ func classifySMTPFailure(stage string, err error) smtpFailure {
 	return smtpFailure{code: "smtp_" + stage + "_failed"}
 }
 
-// RegistrationCode derives the same code on every retry without storing it in the outbox.
-func RegistrationCode(secret string, eventID [16]byte) string {
+func hmacOTPCode(secret, domain string, eventID [16]byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write([]byte("pmrg:registration-verification:v1\x00"))
+	mac.Write([]byte(domain))
 	mac.Write(eventID[:])
 	return fmt.Sprintf("%06d", binary.BigEndian.Uint64(mac.Sum(nil))%1_000_000)
+}
+
+// RegistrationCode derives the same code on every retry without storing it in the outbox.
+func RegistrationCode(secret string, eventID [16]byte) string {
+	return hmacOTPCode(secret, "pmrg:registration-verification:v1\x00", eventID)
+}
+
+// PasswordResetCode derives a deterministic 6-digit password-reset OTP for an outbox event.
+func PasswordResetCode(secret string, eventID [16]byte) string {
+	return hmacOTPCode(secret, "pmrg:password-reset:v1\x00", eventID)
 }
 
 func send(ctx context.Context, cfg config.SMTPConfig, message db.ClaimEmailNotificationRow) smtpFailure {
@@ -74,6 +83,13 @@ func prepareEmail(cfg config.SMTPConfig, message db.ClaimEmailNotificationRow) (
 		message.Title = "Verify your PMRG Solution account"
 		message.Body = "Your verification code is " + RegistrationCode(cfg.OTPSecret, message.ID.Bytes) + ".\n\n" +
 			"The code is valid for 10 minutes from the time it was requested. If you did not request it, you can ignore this email."
+	} else if message.EventType == "password_reset_otp" {
+		if cfg.OTPSecret == "" {
+			return mail.Address{}, message, smtpFailure{code: "password_reset_disabled", permanent: true}
+		}
+		message.Title = "Reset your PMRG Solution password"
+		message.Body = "Your password reset verification code is " + PasswordResetCode(cfg.OTPSecret, message.ID.Bytes) + ".\n\n" +
+			"The code is valid for 10 minutes from the time it was requested. If you did not request a password reset, you can safely ignore this email."
 	}
 	return *to, message, smtpFailure{}
 }
