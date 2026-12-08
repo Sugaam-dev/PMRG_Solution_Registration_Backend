@@ -126,8 +126,11 @@ func TestSprintA4_PaymentsAdmissionAndSyntheticRefund(t *testing.T) {
 		require(t, doJSONReq(t, router, http.MethodPut, feeURL, map[string]any{"amount_paise": 99, "currency": "INR", "active": true}, admin, adminHeaders), http.StatusBadRequest)
 		require(t, doJSONReq(t, router, http.MethodPut, feeURL, fee, admin, adminHeaders), http.StatusOK)
 		var first, second struct {
-			Deadline string `json:"deadline_at"`
-			Amount   int64  `json:"amount_paise"`
+			Deadline   string `json:"deadline_at"`
+			BaseAmount int64  `json:"base_amount_paise"`
+			GstRateBps int32  `json:"gst_rate_bps"`
+			GstAmount  int64  `json:"gst_amount_paise"`
+			Amount     int64  `json:"amount_paise"`
 		}
 		res := doJSONReq(t, router, http.MethodPost, adminURL+"/activate", nil, admin, adminHeaders)
 		require(t, res, http.StatusOK)
@@ -137,7 +140,7 @@ func TestSprintA4_PaymentsAdmissionAndSyntheticRefund(t *testing.T) {
 		res = doJSONReq(t, router, http.MethodPost, adminURL+"/activate", nil, admin, adminHeaders)
 		require(t, res, http.StatusOK)
 		read(t, res, &second)
-		if first.Deadline == "" || first != second || second.Amount != 12345 {
+		if first.Deadline == "" || first != second || second.BaseAmount != 12345 || second.GstRateBps != 1800 || second.GstAmount != 2222 || second.Amount != 14567 {
 			t.Fatalf("unstable fee or deadline: %#v %#v", first, second)
 		}
 		deadline = first.Deadline
@@ -239,7 +242,7 @@ func TestSprintA4_PaymentsAdmissionAndSyntheticRefund(t *testing.T) {
 	}
 
 	t.Run("concurrent_refund_balance_and_verified_outcome", func(t *testing.T) {
-		body := map[string]any{"attempt_id": payment, "amount_paise": 12345, "reason": "Synthetic full refund"}
+		body := map[string]any{"attempt_id": payment, "amount_paise": 14567, "reason": "Synthetic full refund"}
 		require(t, doJSONReq(t, router, http.MethodPost, adminURL+"/refunds", body, hr, hrHeaders), http.StatusForbidden)
 		var wg sync.WaitGroup
 		refunds := make([]*httptest.ResponseRecorder, 2)

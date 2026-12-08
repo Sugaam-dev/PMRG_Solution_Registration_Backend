@@ -71,6 +71,18 @@ func themeForEvent(eventType, title string) emailTheme {
 			Heading:    title,
 			FooterNote: "Sign in to your PMRG Candidate Portal to view your full admissions status and next steps.",
 		}
+	case eventType == "payment_available":
+		heading := title
+		if strings.TrimSpace(heading) == "" {
+			heading = "Payment Activated - Complete Your Admission Payment"
+		}
+		return emailTheme{
+			Badge:      "Payment Activated",
+			BadgeBg:    "#059669",
+			BadgeColor: "#ffffff",
+			Heading:    heading,
+			FooterNote: "Please check your PMRG Solution dashboard and complete your payment before the deadline to confirm your reserved internship seat.",
+		}
 	case strings.HasPrefix(eventType, "payment_"):
 		return emailTheme{
 			Badge:      "Admission Payments",
@@ -117,6 +129,30 @@ func sanitizeHeaderText(s string) string {
 	return strings.Join(strings.Fields(strings.NewReplacer("\r", " ", "\n", " ").Replace(s)), " ")
 }
 
+var simpleDetailKeys = map[string]bool{
+	"Candidate":        true,
+	"Email":            true,
+	"Programme":        true,
+	"Batch":            true,
+	"Date":             true,
+	"Time":             true,
+	"Duration":         true,
+	"Meeting Link":     true,
+	"Reason":           true,
+	"Track":            true,
+	"Cohort":           true,
+	"Amount":           true,
+	"Base Fee":         true,
+	"GST":              true,
+	"GST (18%)":        true,
+	"Total Payable":    true,
+	"Payment Deadline": true,
+	"Payment Window":   true,
+	"Dashboard Link":   true,
+	"Payments Link":    true,
+	"Status":           true,
+}
+
 // renderEmailHTML wraps any notification into a branded PMRG Solution responsive HTML email.
 func renderEmailHTML(message db.ClaimEmailNotificationRow) string {
 	message.Title = sanitizeHeaderText(message.Title)
@@ -129,6 +165,7 @@ func renderEmailHTML(message db.ClaimEmailNotificationRow) string {
 	paragraphs := strings.Split(strings.TrimSpace(message.Body), "\n")
 	var introHTML strings.Builder
 	var detailRows strings.Builder
+	var dashboardURL, paymentsURL string
 	for _, p := range paragraphs {
 		line := strings.TrimSpace(p)
 		if line == "" {
@@ -137,24 +174,35 @@ func renderEmailHTML(message db.ClaimEmailNotificationRow) string {
 		if colonIdx := strings.Index(line, ":"); colonIdx > 0 && colonIdx <= 24 {
 			key := strings.TrimSpace(line[:colonIdx])
 			val := strings.TrimSpace(line[colonIdx+1:])
-			isSimpleKey := key != "" && !strings.ContainsAny(key, ".,!?") && (key == "Candidate" || key == "Email" || key == "Batch" || key == "Date" || key == "Time" || key == "Duration" || key == "Meeting Link" || key == "Reason" || key == "Track" || key == "Cohort" || key == "Amount" || key == "Status")
+			isSimpleKey := key != "" && !strings.ContainsAny(key, ".,!?") && (simpleDetailKeys[key] || strings.HasPrefix(key, "GST ("))
 			if isSimpleKey && val != "" {
+				lowerVal := strings.ToLower(val)
+				isHTTP := strings.HasPrefix(lowerVal, "https://") || strings.HasPrefix(lowerVal, "http://")
+				if key == "Dashboard Link" && isHTTP {
+					dashboardURL = val
+					continue
+				}
+				if key == "Payments Link" && isHTTP {
+					paymentsURL = val
+					continue
+				}
 				valHTML := html.EscapeString(val)
-				if key == "Meeting Link" {
-					lowerVal := strings.ToLower(val)
-					if strings.HasPrefix(lowerVal, "https://") || strings.HasPrefix(lowerVal, "http://") {
-						safeURL := html.EscapeString(val)
-						valHTML = fmt.Sprintf(
-							`<a href="%s" style="color:#0284c7;font-weight:600;text-decoration:underline;">Join Interview Meeting</a><div style="margin-top:4px;font-size:12px;font-weight:400;color:#475569;word-break:break-all;">%s</div>`,
-							safeURL, safeURL,
-						)
-					}
+				if key == "Meeting Link" && isHTTP {
+					safeURL := html.EscapeString(val)
+					valHTML = fmt.Sprintf(
+						`<a href="%s" style="color:#0284c7;font-weight:600;text-decoration:underline;">Join Interview Meeting</a><div style="margin-top:4px;font-size:12px;font-weight:400;color:#475569;word-break:break-all;">%s</div>`,
+						safeURL, safeURL,
+					)
+				}
+				valStyle := "padding:8px 12px;border-bottom:1px solid #e2e8f0;font-size:14px;font-weight:600;color:#0f172a;vertical-align:top;"
+				if key == "Total Payable" {
+					valStyle = "padding:8px 12px;border-bottom:1px solid #e2e8f0;font-size:15px;font-weight:700;color:#0369a1;vertical-align:top;"
 				}
 				detailRows.WriteString(fmt.Sprintf(`
                   <tr>
-                    <td width="130" style="padding:8px 12px;border-bottom:1px solid #e2e8f0;font-size:13px;font-weight:700;color:#475569;vertical-align:top;">%s</td>
-                    <td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;font-size:14px;font-weight:600;color:#0f172a;vertical-align:top;">%s</td>
-                  </tr>`, html.EscapeString(key), valHTML))
+                    <td width="140" style="padding:8px 12px;border-bottom:1px solid #e2e8f0;font-size:13px;font-weight:700;color:#475569;vertical-align:top;">%s</td>
+                    <td style="%s">%s</td>
+                  </tr>`, html.EscapeString(key), valStyle, valHTML))
 				continue
 			}
 		}
@@ -170,6 +218,32 @@ func renderEmailHTML(message db.ClaimEmailNotificationRow) string {
               <table role="presentation" width="100%%" cellspacing="0" cellpadding="0" bgcolor="#f8fafc" style="margin:16px 0 18px 0;background-color:#f8fafc;border:1px solid #cbd5e1;border-radius:12px;border-collapse:separate;">
                 %s
               </table>`, detailRows.String())
+	}
+
+	ctaBlock := ""
+	if paymentsURL != "" || dashboardURL != "" {
+		primaryURL := paymentsURL
+		primaryLabel := "Complete Payment Now"
+		if primaryURL == "" {
+			primaryURL = dashboardURL
+			primaryLabel = "Check Dashboard"
+		}
+		secondaryHTML := ""
+		if dashboardURL != "" && dashboardURL != primaryURL {
+			secondaryHTML = fmt.Sprintf(
+				`<div style="margin-top:10px;font-size:13px;color:#475569;">Or review your application in your <a href="%s" style="color:#0284c7;font-weight:600;text-decoration:underline;">Candidate Dashboard</a></div>`,
+				html.EscapeString(dashboardURL),
+			)
+		}
+		ctaBlock = fmt.Sprintf(`
+              <table role="presentation" width="100%%" cellspacing="0" cellpadding="0" style="margin:20px 0 8px 0;">
+                <tr>
+                  <td align="center">
+                    <a href="%s" style="display:inline-block;padding:13px 28px;border-radius:10px;background-color:#059669;color:#ffffff;font-size:15px;font-weight:700;text-decoration:none;">%s</a>
+                    %s
+                  </td>
+                </tr>
+              </table>`, html.EscapeString(primaryURL), primaryLabel, secondaryHTML)
 	}
 
 	otpBlock := ""
@@ -228,6 +302,7 @@ func renderEmailHTML(message db.ClaimEmailNotificationRow) string {
               %s
               %s
               %s
+              %s
               <div style="margin-top:20px;padding-top:16px;border-top:1px solid #e2e8f0;font-size:12px;line-height:1.5;color:#64748b;">
                 %s
               </div>
@@ -256,6 +331,7 @@ func renderEmailHTML(message db.ClaimEmailNotificationRow) string {
 		otpBlock,
 		introHTML.String(),
 		detailsCard,
+		ctaBlock,
 		html.EscapeString(theme.FooterNote),
 	)
 }

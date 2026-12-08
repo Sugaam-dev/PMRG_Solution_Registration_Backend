@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -93,9 +94,25 @@ func notify(ctx context.Context, q *db.Queries, user, aggregate pgtype.UUID, eve
 	})
 }
 
-func (s *Service) setFee(ctx context.Context, a actor, programme pgtype.UUID, amount int64, currency string, active bool) (db.PmrgProgrammePaymentFee, error) {
+const defaultGSTRateBPS int32 = 1800
+
+// calculateFeeWithGST computes integer paise GST (half-up) without overflowing int64.
+func calculateFeeWithGST(basePaise int64, gstRateBPS int32) (int64, int64) {
+	if basePaise <= 0 || gstRateBPS <= 0 {
+		return 0, basePaise
+	}
+	rate := int64(gstRateBPS)
+	gst := (basePaise/10000)*rate + ((basePaise%10000)*rate+5000)/10000
+	return gst, basePaise + gst
+}
+
+func (s *Service) setFee(ctx context.Context, a actor, programme pgtype.UUID, baseAmount int64, currency string, active bool) (db.PmrgProgrammePaymentFee, error) {
 	var out db.PmrgProgrammePaymentFee
-	if amount < 100 || amount > s.cfg.MaximumPaise || currency != "INR" {
+	if baseAmount < 100 || baseAmount > s.cfg.MaximumPaise || currency != "INR" {
+		return out, errInvalid
+	}
+	gstAmount, totalAmount := calculateFeeWithGST(baseAmount, defaultGSTRateBPS)
+	if totalAmount < 100 || totalAmount > s.cfg.MaximumPaise {
 		return out, errInvalid
 	}
 	err := s.transact(ctx, func(q *db.Queries) error {
@@ -104,13 +121,26 @@ func (s *Service) setFee(ctx context.Context, a actor, programme pgtype.UUID, am
 		}
 		var err error
 		out, err = q.InsertProgrammeFee(ctx, db.InsertProgrammeFeeParams{
-			ProgrammeID: programme, AmountPaise: amount, Active: active, ConfiguredBy: a.id,
+			ProgrammeID:     programme,
+			BaseAmountPaise: baseAmount,
+			GstRateBps:      defaultGSTRateBPS,
+			GstAmountPaise:  gstAmount,
+			AmountPaise:     totalAmount,
+			Active:          active,
+			ConfiguredBy:    a.id,
 		})
 		if err != nil {
 			return err
 		}
 		return audit(ctx, q, a, "PAYMENT_FEE_CONFIGURED", "programme", programme,
-			map[string]any{"version": out.Version, "amount_paise": amount, "active": active})
+			map[string]any{
+				"version":           out.Version,
+				"base_amount_paise": baseAmount,
+				"gst_rate_bps":      defaultGSTRateBPS,
+				"gst_amount_paise":  gstAmount,
+				"amount_paise":      totalAmount,
+				"active":            active,
+			})
 	})
 	return out, err
 }
@@ -178,8 +208,16 @@ func (s *Service) activate(ctx context.Context, a actor, enrollment pgtype.UUID)
 			return errUnavailable
 		}
 		out, err = q.ActivatePaymentObligation(ctx, db.ActivatePaymentObligationParams{
-			EnrollmentID: enrollment, ReservationID: r.ID, FeeID: fee.ID, CandidateName: en.FullName,
-			ProgrammeName: en.ProgrammeName, AmountPaise: fee.AmountPaise, DurationHours: en.ReservationDurationHours.Int32,
+			EnrollmentID:    enrollment,
+			ReservationID:   r.ID,
+			FeeID:           fee.ID,
+			CandidateName:   en.FullName,
+			ProgrammeName:   en.ProgrammeName,
+			BaseAmountPaise: fee.BaseAmountPaise,
+			GstRateBps:      fee.GstRateBps,
+			GstAmountPaise:  fee.GstAmountPaise,
+			AmountPaise:     fee.AmountPaise,
+			DurationHours:   en.ReservationDurationHours.Int32,
 		})
 		if err != nil {
 			return err
@@ -193,10 +231,52 @@ func (s *Service) activate(ctx context.Context, a actor, enrollment pgtype.UUID)
 			map[string]any{"fee_id": uid(fee.ID), "deadline_at": out.DeadlineAt.Time}); err != nil {
 			return err
 		}
-		return notify(ctx, q, en.UserID, out.ID, "payment_available", "Admission payment available",
-			"Visit your internship Payments page to see your fee and deadline.")
+		title, body := buildPaymentActivatedNotification(en, out, s.cfg.ReturnURL)
+		return notify(ctx, q, en.UserID, out.ID, "payment_available", title, body)
 	})
 	return out, err
+}
+
+func buildPaymentActivatedNotification(en db.PaymentEnrollmentRow, out db.PmrgPaymentObligation, returnURL string) (string, string) {
+	paymentsURL := "https://www.pmrgsolution.com/payments"
+	if strings.HasPrefix(returnURL, "https://") || strings.HasPrefix(returnURL, "http://") {
+		paymentsURL = returnURL
+	}
+	dashboardURL := strings.TrimSuffix(paymentsURL, "/payments") + "/dashboard"
+	if !strings.HasSuffix(paymentsURL, "/payments") {
+		dashboardURL = paymentsURL
+	}
+
+	deadlineStr := formatFullIST(out.DeadlineAt.Time)
+	if en.ReservationDurationHours.Valid && en.ReservationDurationHours.Int32 > 0 {
+		deadlineStr = fmt.Sprintf("%s (%d hours window)", deadlineStr, en.ReservationDurationHours.Int32)
+	}
+
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("Dear %s,\n\n", fallbackDash(en.FullName)))
+	b.WriteString("Your admission payment window is now activated. Please check your dashboard and complete your payment before the deadline to confirm your internship seat.\n\n")
+	b.WriteString(fmt.Sprintf("Candidate: %s\n", fallbackDash(en.FullName)))
+	b.WriteString(fmt.Sprintf("Programme: %s\n", fallbackDash(en.ProgrammeName)))
+	b.WriteString(fmt.Sprintf("Batch: %s\n", fallbackDash(en.CohortName)))
+	if out.GstAmountPaise > 0 {
+		gstLabel := "18%"
+		if out.GstRateBps%100 != 0 {
+			gstLabel = fmt.Sprintf("%.2f%%", float64(out.GstRateBps)/100.0)
+		} else if out.GstRateBps > 0 {
+			gstLabel = fmt.Sprintf("%d%%", out.GstRateBps/100)
+		}
+		b.WriteString(fmt.Sprintf("Base Fee: %s\n", formatCurrency(out.Currency, out.BaseAmountPaise)))
+		b.WriteString(fmt.Sprintf("GST (%s): %s\n", gstLabel, formatCurrency(out.Currency, out.GstAmountPaise)))
+		b.WriteString(fmt.Sprintf("Total Payable: %s\n", formatCurrency(out.Currency, out.AmountPaise)))
+	} else {
+		b.WriteString(fmt.Sprintf("Amount: %s\n", formatCurrency(out.Currency, out.AmountPaise)))
+	}
+	b.WriteString(fmt.Sprintf("Payment Deadline: %s\n", deadlineStr))
+	b.WriteString("Status: Payment Activated - Complete Payment on Dashboard\n")
+	b.WriteString(fmt.Sprintf("Dashboard Link: %s\n", dashboardURL))
+	b.WriteString(fmt.Sprintf("Payments Link: %s", paymentsURL))
+
+	return "Payment Activated - Complete Your Admission Payment", b.String()
 }
 
 type checkout struct {

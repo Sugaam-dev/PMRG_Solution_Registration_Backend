@@ -266,6 +266,9 @@ type PmrgPaymentObligation struct {
 	FeeID            pgtype.UUID        `json:"fee_id"`
 	CandidateName    string             `json:"candidate_name"`
 	ProgrammeName    string             `json:"programme_name"`
+	BaseAmountPaise  int64              `json:"base_amount_paise"`
+	GstRateBps       int32              `json:"gst_rate_bps"`
+	GstAmountPaise   int64              `json:"gst_amount_paise"`
 	AmountPaise      int64              `json:"amount_paise"`
 	Currency         string             `json:"currency"`
 	AvailableAt      pgtype.Timestamptz `json:"available_at"`
@@ -361,14 +364,17 @@ type PmrgProgrammeFaq struct {
 }
 
 type PmrgProgrammePaymentFee struct {
-	ID           pgtype.UUID        `json:"id"`
-	ProgrammeID  pgtype.UUID        `json:"programme_id"`
-	Version      int32              `json:"version"`
-	AmountPaise  int64              `json:"amount_paise"`
-	Currency     string             `json:"currency"`
-	Active       bool               `json:"active"`
-	ConfiguredBy pgtype.UUID        `json:"configured_by"`
-	ConfiguredAt pgtype.Timestamptz `json:"configured_at"`
+	ID              pgtype.UUID        `json:"id"`
+	ProgrammeID     pgtype.UUID        `json:"programme_id"`
+	Version         int32              `json:"version"`
+	BaseAmountPaise int64              `json:"base_amount_paise"`
+	GstRateBps      int32              `json:"gst_rate_bps"`
+	GstAmountPaise  int64              `json:"gst_amount_paise"`
+	AmountPaise     int64              `json:"amount_paise"`
+	Currency        string             `json:"currency"`
+	Active          bool               `json:"active"`
+	ConfiguredBy    pgtype.UUID        `json:"configured_by"`
+	ConfiguredAt    pgtype.Timestamptz `json:"configured_at"`
 }
 
 type PmrgRegistrationVerification struct {

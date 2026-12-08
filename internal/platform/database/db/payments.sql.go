@@ -13,20 +13,23 @@ import (
 
 const activatePaymentObligation = `-- name: ActivatePaymentObligation :one
 INSERT INTO pmrg.payment_obligations (enrollment_id, reservation_id, fee_id, candidate_name, programme_name,
-    amount_paise, currency, available_at, deadline_at, duration_hours)
-VALUES ($1, $2, $3, $4, $5, $6, 'INR', statement_timestamp(),
-        statement_timestamp() + $7::int * interval '1 hour', $7)
-RETURNING id, enrollment_id, reservation_id, fee_id, candidate_name, programme_name, amount_paise, currency, available_at, deadline_at, duration_hours, admission_paid_at, applied_attempt_id
+    base_amount_paise, gst_rate_bps, gst_amount_paise, amount_paise, currency, available_at, deadline_at, duration_hours)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'INR', statement_timestamp(),
+        statement_timestamp() + $10::int * interval '1 hour', $10)
+RETURNING id, enrollment_id, reservation_id, fee_id, candidate_name, programme_name, base_amount_paise, gst_rate_bps, gst_amount_paise, amount_paise, currency, available_at, deadline_at, duration_hours, admission_paid_at, applied_attempt_id
 `
 
 type ActivatePaymentObligationParams struct {
-	EnrollmentID  pgtype.UUID `json:"enrollment_id"`
-	ReservationID pgtype.UUID `json:"reservation_id"`
-	FeeID         pgtype.UUID `json:"fee_id"`
-	CandidateName string      `json:"candidate_name"`
-	ProgrammeName string      `json:"programme_name"`
-	AmountPaise   int64       `json:"amount_paise"`
-	DurationHours int32       `json:"duration_hours"`
+	EnrollmentID    pgtype.UUID `json:"enrollment_id"`
+	ReservationID   pgtype.UUID `json:"reservation_id"`
+	FeeID           pgtype.UUID `json:"fee_id"`
+	CandidateName   string      `json:"candidate_name"`
+	ProgrammeName   string      `json:"programme_name"`
+	BaseAmountPaise int64       `json:"base_amount_paise"`
+	GstRateBps      int32       `json:"gst_rate_bps"`
+	GstAmountPaise  int64       `json:"gst_amount_paise"`
+	AmountPaise     int64       `json:"amount_paise"`
+	DurationHours   int32       `json:"duration_hours"`
 }
 
 func (q *Queries) ActivatePaymentObligation(ctx context.Context, arg ActivatePaymentObligationParams) (PmrgPaymentObligation, error) {
@@ -36,6 +39,9 @@ func (q *Queries) ActivatePaymentObligation(ctx context.Context, arg ActivatePay
 		arg.FeeID,
 		arg.CandidateName,
 		arg.ProgrammeName,
+		arg.BaseAmountPaise,
+		arg.GstRateBps,
+		arg.GstAmountPaise,
 		arg.AmountPaise,
 		arg.DurationHours,
 	)
@@ -47,6 +53,9 @@ func (q *Queries) ActivatePaymentObligation(ctx context.Context, arg ActivatePay
 		&i.FeeID,
 		&i.CandidateName,
 		&i.ProgrammeName,
+		&i.BaseAmountPaise,
+		&i.GstRateBps,
+		&i.GstAmountPaise,
 		&i.AmountPaise,
 		&i.Currency,
 		&i.AvailableAt,
@@ -387,23 +396,29 @@ func (q *Queries) InsertPaymentReceipt(ctx context.Context, arg InsertPaymentRec
 }
 
 const insertProgrammeFee = `-- name: InsertProgrammeFee :one
-INSERT INTO pmrg.programme_payment_fees (programme_id, version, amount_paise, active, configured_by)
+INSERT INTO pmrg.programme_payment_fees (programme_id, version, base_amount_paise, gst_rate_bps, gst_amount_paise, amount_paise, active, configured_by)
 VALUES ($1,
         (SELECT coalesce(max(version), 0) + 1 FROM pmrg.programme_payment_fees f WHERE f.programme_id = $1),
-        $2, $3, $4)
-RETURNING id, programme_id, version, amount_paise, currency, active, configured_by, configured_at
+        $2, $3, $4, $5, $6, $7)
+RETURNING id, programme_id, version, base_amount_paise, gst_rate_bps, gst_amount_paise, amount_paise, currency, active, configured_by, configured_at
 `
 
 type InsertProgrammeFeeParams struct {
-	ProgrammeID  pgtype.UUID `json:"programme_id"`
-	AmountPaise  int64       `json:"amount_paise"`
-	Active       bool        `json:"active"`
-	ConfiguredBy pgtype.UUID `json:"configured_by"`
+	ProgrammeID     pgtype.UUID `json:"programme_id"`
+	BaseAmountPaise int64       `json:"base_amount_paise"`
+	GstRateBps      int32       `json:"gst_rate_bps"`
+	GstAmountPaise  int64       `json:"gst_amount_paise"`
+	AmountPaise     int64       `json:"amount_paise"`
+	Active          bool        `json:"active"`
+	ConfiguredBy    pgtype.UUID `json:"configured_by"`
 }
 
 func (q *Queries) InsertProgrammeFee(ctx context.Context, arg InsertProgrammeFeeParams) (PmrgProgrammePaymentFee, error) {
 	row := q.db.QueryRow(ctx, insertProgrammeFee,
 		arg.ProgrammeID,
+		arg.BaseAmountPaise,
+		arg.GstRateBps,
+		arg.GstAmountPaise,
 		arg.AmountPaise,
 		arg.Active,
 		arg.ConfiguredBy,
@@ -413,6 +428,9 @@ func (q *Queries) InsertProgrammeFee(ctx context.Context, arg InsertProgrammeFee
 		&i.ID,
 		&i.ProgrammeID,
 		&i.Version,
+		&i.BaseAmountPaise,
+		&i.GstRateBps,
+		&i.GstAmountPaise,
 		&i.AmountPaise,
 		&i.Currency,
 		&i.Active,
@@ -483,7 +501,7 @@ func (q *Queries) LatestPaymentOrder(ctx context.Context, obligationID pgtype.UU
 }
 
 const latestProgrammeFee = `-- name: LatestProgrammeFee :one
-SELECT id, programme_id, version, amount_paise, currency, active, configured_by, configured_at FROM pmrg.programme_payment_fees WHERE programme_id = $1 ORDER BY version DESC LIMIT 1
+SELECT id, programme_id, version, base_amount_paise, gst_rate_bps, gst_amount_paise, amount_paise, currency, active, configured_by, configured_at FROM pmrg.programme_payment_fees WHERE programme_id = $1 ORDER BY version DESC LIMIT 1
 `
 
 func (q *Queries) LatestProgrammeFee(ctx context.Context, programmeID pgtype.UUID) (PmrgProgrammePaymentFee, error) {
@@ -493,6 +511,9 @@ func (q *Queries) LatestProgrammeFee(ctx context.Context, programmeID pgtype.UUI
 		&i.ID,
 		&i.ProgrammeID,
 		&i.Version,
+		&i.BaseAmountPaise,
+		&i.GstRateBps,
+		&i.GstAmountPaise,
 		&i.AmountPaise,
 		&i.Currency,
 		&i.Active,
@@ -629,7 +650,7 @@ func (q *Queries) ListPaymentExceptions(ctx context.Context) ([]PmrgPaymentExcep
 }
 
 const lockPaymentObligation = `-- name: LockPaymentObligation :one
-SELECT id, enrollment_id, reservation_id, fee_id, candidate_name, programme_name, amount_paise, currency, available_at, deadline_at, duration_hours, admission_paid_at, applied_attempt_id FROM pmrg.payment_obligations WHERE enrollment_id = $1 FOR UPDATE
+SELECT id, enrollment_id, reservation_id, fee_id, candidate_name, programme_name, base_amount_paise, gst_rate_bps, gst_amount_paise, amount_paise, currency, available_at, deadline_at, duration_hours, admission_paid_at, applied_attempt_id FROM pmrg.payment_obligations WHERE enrollment_id = $1 FOR UPDATE
 `
 
 func (q *Queries) LockPaymentObligation(ctx context.Context, enrollmentID pgtype.UUID) (PmrgPaymentObligation, error) {
@@ -642,6 +663,9 @@ func (q *Queries) LockPaymentObligation(ctx context.Context, enrollmentID pgtype
 		&i.FeeID,
 		&i.CandidateName,
 		&i.ProgrammeName,
+		&i.BaseAmountPaise,
+		&i.GstRateBps,
+		&i.GstAmountPaise,
 		&i.AmountPaise,
 		&i.Currency,
 		&i.AvailableAt,
@@ -1035,7 +1059,7 @@ func (q *Queries) PaymentExceptionsForEnrollment(ctx context.Context, enrollment
 }
 
 const paymentObligation = `-- name: PaymentObligation :one
-SELECT id, enrollment_id, reservation_id, fee_id, candidate_name, programme_name, amount_paise, currency, available_at, deadline_at, duration_hours, admission_paid_at, applied_attempt_id FROM pmrg.payment_obligations WHERE enrollment_id = $1
+SELECT id, enrollment_id, reservation_id, fee_id, candidate_name, programme_name, base_amount_paise, gst_rate_bps, gst_amount_paise, amount_paise, currency, available_at, deadline_at, duration_hours, admission_paid_at, applied_attempt_id FROM pmrg.payment_obligations WHERE enrollment_id = $1
 `
 
 func (q *Queries) PaymentObligation(ctx context.Context, enrollmentID pgtype.UUID) (PmrgPaymentObligation, error) {
@@ -1048,6 +1072,9 @@ func (q *Queries) PaymentObligation(ctx context.Context, enrollmentID pgtype.UUI
 		&i.FeeID,
 		&i.CandidateName,
 		&i.ProgrammeName,
+		&i.BaseAmountPaise,
+		&i.GstRateBps,
+		&i.GstAmountPaise,
 		&i.AmountPaise,
 		&i.Currency,
 		&i.AvailableAt,
@@ -1060,7 +1087,7 @@ func (q *Queries) PaymentObligation(ctx context.Context, enrollmentID pgtype.UUI
 }
 
 const paymentObligationForOrder = `-- name: PaymentObligationForOrder :one
-SELECT b.id, b.enrollment_id, b.reservation_id, b.fee_id, b.candidate_name, b.programme_name, b.amount_paise, b.currency, b.available_at, b.deadline_at, b.duration_hours, b.admission_paid_at, b.applied_attempt_id FROM pmrg.payment_obligations b JOIN pmrg.payment_orders o ON o.obligation_id = b.id WHERE o.id = $1
+SELECT b.id, b.enrollment_id, b.reservation_id, b.fee_id, b.candidate_name, b.programme_name, b.base_amount_paise, b.gst_rate_bps, b.gst_amount_paise, b.amount_paise, b.currency, b.available_at, b.deadline_at, b.duration_hours, b.admission_paid_at, b.applied_attempt_id FROM pmrg.payment_obligations b JOIN pmrg.payment_orders o ON o.obligation_id = b.id WHERE o.id = $1
 `
 
 func (q *Queries) PaymentObligationForOrder(ctx context.Context, id pgtype.UUID) (PmrgPaymentObligation, error) {
@@ -1073,6 +1100,9 @@ func (q *Queries) PaymentObligationForOrder(ctx context.Context, id pgtype.UUID)
 		&i.FeeID,
 		&i.CandidateName,
 		&i.ProgrammeName,
+		&i.BaseAmountPaise,
+		&i.GstRateBps,
+		&i.GstAmountPaise,
 		&i.AmountPaise,
 		&i.Currency,
 		&i.AvailableAt,
@@ -1246,7 +1276,7 @@ func (q *Queries) PaymentStats(ctx context.Context, arg PaymentStatsParams) (Pay
 }
 
 const programmeFeeHistory = `-- name: ProgrammeFeeHistory :many
-SELECT id, programme_id, version, amount_paise, currency, active, configured_by, configured_at FROM pmrg.programme_payment_fees WHERE programme_id = $1 ORDER BY version DESC LIMIT 100
+SELECT id, programme_id, version, base_amount_paise, gst_rate_bps, gst_amount_paise, amount_paise, currency, active, configured_by, configured_at FROM pmrg.programme_payment_fees WHERE programme_id = $1 ORDER BY version DESC LIMIT 100
 `
 
 func (q *Queries) ProgrammeFeeHistory(ctx context.Context, programmeID pgtype.UUID) ([]PmrgProgrammePaymentFee, error) {
@@ -1262,6 +1292,9 @@ func (q *Queries) ProgrammeFeeHistory(ctx context.Context, programmeID pgtype.UU
 			&i.ID,
 			&i.ProgrammeID,
 			&i.Version,
+			&i.BaseAmountPaise,
+			&i.GstRateBps,
+			&i.GstAmountPaise,
 			&i.AmountPaise,
 			&i.Currency,
 			&i.Active,

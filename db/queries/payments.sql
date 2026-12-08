@@ -27,10 +27,11 @@ SELECT * FROM pmrg.programme_payment_fees WHERE programme_id = $1 ORDER BY versi
 SELECT id FROM pmrg.programmes WHERE id = $1 FOR UPDATE;
 
 -- name: InsertProgrammeFee :one
-INSERT INTO pmrg.programme_payment_fees (programme_id, version, amount_paise, active, configured_by)
+INSERT INTO pmrg.programme_payment_fees (programme_id, version, base_amount_paise, gst_rate_bps, gst_amount_paise, amount_paise, active, configured_by)
 VALUES (sqlc.arg(programme_id),
         (SELECT coalesce(max(version), 0) + 1 FROM pmrg.programme_payment_fees f WHERE f.programme_id = sqlc.arg(programme_id)),
-        sqlc.arg(amount_paise), sqlc.arg(active), sqlc.arg(configured_by))
+        sqlc.arg(base_amount_paise), sqlc.arg(gst_rate_bps), sqlc.arg(gst_amount_paise), sqlc.arg(amount_paise),
+        sqlc.arg(active), sqlc.arg(configured_by))
 RETURNING *;
 
 -- name: LockPaymentReservation :one
@@ -44,8 +45,8 @@ SELECT * FROM pmrg.payment_obligations WHERE enrollment_id = $1 FOR UPDATE;
 
 -- name: ActivatePaymentObligation :one
 INSERT INTO pmrg.payment_obligations (enrollment_id, reservation_id, fee_id, candidate_name, programme_name,
-    amount_paise, currency, available_at, deadline_at, duration_hours)
-VALUES ($1, $2, $3, $4, $5, $6, 'INR', statement_timestamp(),
+    base_amount_paise, gst_rate_bps, gst_amount_paise, amount_paise, currency, available_at, deadline_at, duration_hours)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'INR', statement_timestamp(),
         statement_timestamp() + sqlc.arg(duration_hours)::int * interval '1 hour', sqlc.arg(duration_hours))
 RETURNING *;
 

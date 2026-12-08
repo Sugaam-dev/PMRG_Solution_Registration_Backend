@@ -191,14 +191,19 @@ func (s *Service) changeFee(r *http.Request, a actor) (any, error) {
 		return nil, err
 	}
 	var body struct {
-		Amount   int64  `json:"amount_paise"`
-		Currency string `json:"currency"`
-		Active   *bool  `json:"active"`
+		BaseAmount int64  `json:"base_amount_paise"`
+		Amount     int64  `json:"amount_paise"`
+		Currency   string `json:"currency"`
+		Active     *bool  `json:"active"`
 	}
 	if decode(r, &body) != nil || body.Active == nil {
 		return nil, errInvalid
 	}
-	return s.setFee(r.Context(), a, id, body.Amount, body.Currency, *body.Active)
+	base := body.BaseAmount
+	if base == 0 {
+		base = body.Amount
+	}
+	return s.setFee(r.Context(), a, id, base, body.Currency, *body.Active)
 }
 
 func (s *Service) activateAction(r *http.Request, a actor) (any, error) {
