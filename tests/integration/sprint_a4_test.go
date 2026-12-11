@@ -375,4 +375,105 @@ func TestSprintA4_PaymentsAdmissionAndSyntheticRefund(t *testing.T) {
 			t.Fatalf("recovery capacity=%d,%d err=%v", reserved, confirmed, err)
 		}
 	})
+
+	t.Run("reopen_expired_payment_window_allows_new_checkout", func(t *testing.T) {
+		var reopenCohort string
+		if err := conn.QueryRow(ctx, `INSERT INTO pmrg.cohorts (programme_id,code,name,status,registration_open,max_seats,reservation_duration_hours)
+			VALUES ($1,'a4-reopen-cohort','A4 Reopen Cohort','open',true,2,24) RETURNING id`, programme).Scan(&reopenCohort); err != nil {
+			t.Fatal(err)
+		}
+		cookies, headers, id := createSubmittedCandidate(t, router, idSvc, "a4-reopen@pmrg.test", "A4 Reopen Candidate", reopenCohort, track)
+		stuHeaders := map[string]string{"Origin": "http://localhost:3000", "X-CSRF-Token": headers, "X-PMRG-Mock-Control": control}
+		_, err := conn.Exec(ctx, `
+			WITH d AS (
+				INSERT INTO pmrg.interview_days (cohort_id,interview_date,day_label)
+				VALUES ($1,current_date,'Reopen test interview')
+				ON CONFLICT (cohort_id,interview_date) DO UPDATE SET day_label = excluded.day_label RETURNING id
+			), s AS (
+				INSERT INTO pmrg.interview_slots (day_id,starts_at,ends_at,duration_minutes,booked_count)
+				SELECT id,date_trunc('day',now())+interval '5 hours',date_trunc('day',now())+interval '5 hours 30 minutes',30,1 FROM d
+				RETURNING id
+			), b AS (
+				INSERT INTO pmrg.interview_bookings (enrollment_id,slot_id,interviewer_user_id,status,completed_at)
+				SELECT $2,id,$3,'completed',now() FROM s RETURNING id
+			)
+			INSERT INTO pmrg.interview_evaluations (booking_id,enrollment_id,evaluator_user_id,score,remarks,recommendation)
+			SELECT id,$2,$3,90,'Synthetic reopen fixture','recommend_select' FROM b`, reopenCohort, id, adminID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		require(t, doJSONReq(t, router, http.MethodPost, "/api/v1/admin/enrollments/"+id+"/decision",
+			map[string]string{"decision": "selected"}, admin, adminHeaders), http.StatusOK)
+
+		stuPath, admPath := "/api/v1/student/payments/"+id, "/api/v1/admin/payments/"+id
+		require(t, doJSONReq(t, router, http.MethodPost, admPath+"/activate", nil, admin, adminHeaders), http.StatusOK)
+
+		// Active (unexpired) window cannot be reopened yet.
+		require(t, doJSONReq(t, router, http.MethodPost, admPath+"/reopen",
+			map[string]any{"reason": "Too early"}, admin, adminHeaders), http.StatusConflict)
+
+		firstCheckout := doJSONReq(t, router, http.MethodPost, stuPath+"/checkout", nil, cookies, stuHeaders)
+		require(t, firstCheckout, http.StatusOK)
+		var firstOrder struct {
+			OrderID string `json:"order_id"`
+		}
+		read(t, firstCheckout, &firstOrder)
+
+		// Expire both the obligation/reservation window and the mock provider order.
+		_, err = conn.Exec(ctx, `WITH b AS (
+			UPDATE pmrg.payment_obligations SET available_at=now()-interval '26 hours', deadline_at=now()-interval '2 hours'
+			WHERE enrollment_id=$1 RETURNING reservation_id,deadline_at)
+			UPDATE pmrg.cohort_seat_reservations r SET payment_deadline_at=b.deadline_at FROM b WHERE r.id=b.reservation_id`, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = conn.Exec(ctx, `
+			UPDATE pmrg.payment_orders SET expires_at = now() - interval '2 hours' WHERE id = $1;
+			UPDATE pmrg.payment_mock_evidence
+			SET data = jsonb_set(data, '{order_expiry_time}', to_jsonb((now() - interval '2 hours')::timestamptz))
+			WHERE kind = 'order' AND ref = $2;`, firstOrder.OrderID, firstOrder.OrderID)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Expired view shows can_reopen=true for admin and blocks checkout for student.
+		admView := doJSONReq(t, router, http.MethodGet, admPath, nil, admin, nil)
+		require(t, admView, http.StatusOK)
+		if !strings.Contains(admView.Body.String(), `"status":"expired"`) || !strings.Contains(admView.Body.String(), `"can_reopen":true`) {
+			t.Fatalf("expected expired view with can_reopen=true, got %s", admView.Body.String())
+		}
+		require(t, doJSONReq(t, router, http.MethodPost, stuPath+"/checkout", nil, cookies, stuHeaders), http.StatusConflict)
+
+		// Auth/validation guards on reopen.
+		require(t, doJSONReq(t, router, http.MethodPost, admPath+"/reopen", map[string]any{"reason": "No MFA"}, aal1, aal1Headers), http.StatusForbidden)
+		require(t, doJSONReq(t, router, http.MethodPost, admPath+"/reopen", map[string]any{"reason": "   "}, admin, adminHeaders), http.StatusBadRequest)
+		require(t, doJSONReq(t, router, http.MethodPost, admPath+"/reopen", map[string]any{"duration_hours": 0, "reason": "Bad duration"}, admin, adminHeaders), http.StatusBadRequest)
+
+		// Admin re-opens expired payment window for 48 hours.
+		reopened := doJSONReq(t, router, http.MethodPost, admPath+"/reopen",
+			map[string]any{"duration_hours": 48, "reason": "Candidate requested extension"}, admin, adminHeaders)
+		require(t, reopened, http.StatusOK)
+		if !strings.Contains(reopened.Body.String(), `"status":"payable"`) || !strings.Contains(reopened.Body.String(), `"can_reopen":false`) {
+			t.Fatalf("expected payable view after reopen, got %s", reopened.Body.String())
+		}
+
+		// Student can now create a fresh order and complete admission payment.
+		secondCheckout := doJSONReq(t, router, http.MethodPost, stuPath+"/checkout", nil, cookies, stuHeaders)
+		require(t, secondCheckout, http.StatusOK)
+		var secondOrder struct {
+			OrderID string `json:"order_id"`
+		}
+		read(t, secondCheckout, &secondOrder)
+		if secondOrder.OrderID == "" || secondOrder.OrderID == firstOrder.OrderID {
+			t.Fatalf("expected new order after reopen, old=%s new=%s", firstOrder.OrderID, secondOrder.OrderID)
+		}
+		require(t, doJSONReq(t, router, http.MethodPost, stuPath+"/mock-checkout", map[string]string{
+			"order_id": secondOrder.OrderID, "attempt_id": uuid.NewString(), "scenario": "success",
+		}, cookies, stuHeaders), http.StatusOK)
+		finalView := doJSONReq(t, router, http.MethodGet, admPath, nil, admin, nil)
+		require(t, finalView, http.StatusOK)
+		if !strings.Contains(finalView.Body.String(), `"status":"admitted"`) {
+			t.Fatalf("expected admitted after reopened checkout payment, got %s", finalView.Body.String())
+		}
+	})
 }

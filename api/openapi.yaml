@@ -694,6 +694,27 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/PaymentObligation" }
         "4XX": { $ref: "#/components/responses/ErrorResponse" }
+  /api/v1/admin/payments/{enrollment}/reopen:
+    parameters: [{ $ref: "#/components/parameters/PaymentEnrollment" }]
+    post:
+      operationId: reopenAdmissionPaymentWindow
+      summary: Reconcile prior order state and re-open an expired payment window as admin with aal2
+      security: [{ cookieAuth: [], csrfHeader: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [reason]
+              properties:
+                duration_hours: { type: integer, minimum: 1, maximum: 720 }
+                reason: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "200": { $ref: "#/components/responses/PaymentViewResponse" }
+        "4XX": { $ref: "#/components/responses/ErrorResponse" }
+        "503": { $ref: "#/components/responses/ErrorResponse" }
   /api/v1/admin/payments/{enrollment}/reconcile:
     parameters: [{ $ref: "#/components/parameters/PaymentEnrollment" }]
     post:
@@ -896,6 +917,7 @@ components:
         status: { type: string }
         provider: { type: string }
         can_activate: { type: boolean }
+        can_reopen: { type: boolean }
         obligation: { $ref: "#/components/schemas/PaymentObligation" }
         order:
           type: object

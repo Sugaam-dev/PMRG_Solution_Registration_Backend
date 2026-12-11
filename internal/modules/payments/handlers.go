@@ -49,6 +49,7 @@ func RegisterRoutes(r chi.Router, svc *Service, id *identity.Service, origins []
 			r.Get("/receipts/{receipt}", svc.receipt("admin"))
 			r.Get("/{enrollment}", svc.route("admin", svc.detail))
 			r.Post("/{enrollment}/activate", svc.route("admin", svc.activateAction))
+			r.Post("/{enrollment}/reopen", svc.route("admin", svc.reopenAction))
 			r.Post("/{enrollment}/reconcile", svc.route("admin", svc.reconcile))
 			r.Post("/{enrollment}/refunds", svc.route("admin", svc.newRefund))
 			r.Post("/refunds/{refund}/approve", svc.route("admin", svc.refundApproval))
@@ -212,6 +213,21 @@ func (s *Service) activateAction(r *http.Request, a actor) (any, error) {
 		return nil, err
 	}
 	return s.activate(r.Context(), a, id)
+}
+
+func (s *Service) reopenAction(r *http.Request, a actor) (any, error) {
+	id, err := pathID(r, "enrollment")
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		DurationHours *int32 `json:"duration_hours"`
+		Reason        string `json:"reason"`
+	}
+	if err := decode(r, &body); err != nil {
+		return nil, err
+	}
+	return s.reopen(r.Context(), a, id, body.DurationHours, body.Reason)
 }
 
 func (s *Service) startCheckout(r *http.Request, a actor) (any, error) {

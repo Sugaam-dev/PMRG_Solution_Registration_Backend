@@ -58,12 +58,18 @@ func txt(v string) pgtype.Text             { return pgtype.Text{String: v, Valid
 func stamp(t time.Time) pgtype.Timestamptz { return pgtype.Timestamptz{Time: t, Valid: !t.IsZero()} }
 
 func (s *Service) transact(ctx context.Context, f func(*db.Queries) error) error {
+	return s.transactTx(ctx, func(_ pgx.Tx, q *db.Queries) error {
+		return f(q)
+	})
+}
+
+func (s *Service) transactTx(ctx context.Context, f func(pgx.Tx, *db.Queries) error) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if err := f(s.q.WithTx(tx)); err != nil {
+	if err := f(tx, s.q.WithTx(tx)); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -82,15 +88,18 @@ func audit(ctx context.Context, q *db.Queries, a actor, action, resource string,
 }
 
 func notify(ctx context.Context, q *db.Queries, user, aggregate pgtype.UUID, eventType, title, body string) error {
-	key := eventType + "." + uid(aggregate)
+	return notifyWithKey(ctx, q, user, aggregate, eventType+"."+uid(aggregate), eventType, title, body)
+}
+
+func notifyWithKey(ctx context.Context, q *db.Queries, user, aggregate pgtype.UUID, dedupeKey, eventType, title, body string) error {
 	if err := q.InsertOutboxEvent(ctx, db.InsertOutboxEventParams{
-		EventType: eventType, AggregateType: "payment", AggregateID: aggregate, DedupeKey: key,
+		EventType: eventType, AggregateType: "payment", AggregateID: aggregate, DedupeKey: dedupeKey,
 		Payload: []byte("{}"),
 	}); err != nil {
 		return err
 	}
 	return q.InsertNotification(ctx, db.InsertNotificationParams{
-		UserID: user, EventType: eventType, Title: title, Body: body, DedupeKey: key,
+		UserID: user, EventType: eventType, Title: title, Body: body, DedupeKey: dedupeKey,
 	})
 }
 
@@ -238,6 +247,10 @@ func (s *Service) activate(ctx context.Context, a actor, enrollment pgtype.UUID)
 }
 
 func buildPaymentActivatedNotification(en db.PaymentEnrollmentRow, out db.PmrgPaymentObligation, returnURL string) (string, string) {
+	return buildPaymentWindowNotification(en, out, en.ReservationDurationHours.Int32, returnURL, false)
+}
+
+func buildPaymentWindowNotification(en db.PaymentEnrollmentRow, out db.PmrgPaymentObligation, durationHours int32, returnURL string, reopened bool) (string, string) {
 	paymentsURL := "https://www.pmrgsolution.com/payments"
 	if strings.HasPrefix(returnURL, "https://") || strings.HasPrefix(returnURL, "http://") {
 		paymentsURL = returnURL
@@ -248,13 +261,17 @@ func buildPaymentActivatedNotification(en db.PaymentEnrollmentRow, out db.PmrgPa
 	}
 
 	deadlineStr := formatFullIST(out.DeadlineAt.Time)
-	if en.ReservationDurationHours.Valid && en.ReservationDurationHours.Int32 > 0 {
-		deadlineStr = fmt.Sprintf("%s (%d hours window)", deadlineStr, en.ReservationDurationHours.Int32)
+	if durationHours > 0 {
+		deadlineStr = fmt.Sprintf("%s (%d hours window)", deadlineStr, durationHours)
 	}
 
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("Dear %s,\n\n", fallbackDash(en.FullName)))
-	b.WriteString("Your admission payment window is now activated. Please check your dashboard and complete your payment before the deadline to confirm your internship seat.\n\n")
+	if reopened {
+		b.WriteString("Your admission payment window has been re-opened. Please check your dashboard and complete your payment before the new deadline to confirm your internship seat.\n\n")
+	} else {
+		b.WriteString("Your admission payment window is now activated. Please check your dashboard and complete your payment before the deadline to confirm your internship seat.\n\n")
+	}
 	b.WriteString(fmt.Sprintf("Candidate: %s\n", fallbackDash(en.FullName)))
 	b.WriteString(fmt.Sprintf("Programme: %s\n", fallbackDash(en.ProgrammeName)))
 	b.WriteString(fmt.Sprintf("Batch: %s\n", fallbackDash(en.CohortName)))
@@ -272,11 +289,186 @@ func buildPaymentActivatedNotification(en db.PaymentEnrollmentRow, out db.PmrgPa
 		b.WriteString(fmt.Sprintf("Amount: %s\n", formatCurrency(out.Currency, out.AmountPaise)))
 	}
 	b.WriteString(fmt.Sprintf("Payment Deadline: %s\n", deadlineStr))
-	b.WriteString("Status: Payment Activated - Complete Payment on Dashboard\n")
+	if reopened {
+		b.WriteString("Status: Payment Window Re-opened - Complete Payment on Dashboard\n")
+	} else {
+		b.WriteString("Status: Payment Activated - Complete Payment on Dashboard\n")
+	}
 	b.WriteString(fmt.Sprintf("Dashboard Link: %s\n", dashboardURL))
 	b.WriteString(fmt.Sprintf("Payments Link: %s", paymentsURL))
 
+	if reopened {
+		return "Payment Window Re-opened - Complete Your Admission Payment", b.String()
+	}
 	return "Payment Activated - Complete Your Admission Payment", b.String()
+}
+
+const maxReopenDurationHours int32 = 720
+
+// reopen extends an expired admission payment window after reconciling any prior order evidence.
+func (s *Service) reopen(ctx context.Context, a actor, enrollment pgtype.UUID, durationHours *int32, reason string) (paymentView, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" || len(reason) > 500 {
+		return paymentView{}, errInvalid
+	}
+	if durationHours != nil && (*durationHours < 1 || *durationHours > maxReopenDurationHours) {
+		return paymentView{}, errInvalid
+	}
+	if s.provider == nil {
+		return paymentView{}, errUnavailable
+	}
+	b, err := s.q.PaymentObligation(ctx, enrollment)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return paymentView{}, errUnavailable
+	}
+	if err != nil {
+		return paymentView{}, err
+	}
+	latest, err := s.q.LatestPaymentOrder(ctx, b.ID)
+	if err == nil && latest.State != "closed" {
+		if latest.Provider != s.cfg.Provider {
+			return paymentView{}, errUnavailable
+		}
+		if latest.State == "creating" {
+			o, orderErr := s.provider.order(ctx, uid(latest.ID))
+			switch {
+			case orderErr == nil:
+				if _, err := s.reconcileOrderWithOrder(ctx, latest, o); err != nil {
+					return paymentView{}, err
+				}
+			case errors.Is(orderErr, errProviderNotFound):
+				if latest.ExpiresAt.Time.After(time.Now()) {
+					return paymentView{}, errBusy
+				}
+			default:
+				return paymentView{}, s.providerIssue(ctx, latest, "provider_unavailable", orderErr)
+			}
+		} else {
+			if _, err := s.reconcileOrder(ctx, latest); err != nil {
+				return paymentView{}, err
+			}
+		}
+	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return paymentView{}, err
+	}
+
+	err = s.transactTx(ctx, func(tx pgx.Tx, q *db.Queries) error {
+		en, r, err := lockAdmission(ctx, q, enrollment, pgtype.UUID{})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errUnavailable
+		}
+		if err != nil {
+			return err
+		}
+		locked, err := q.LockPaymentObligation(ctx, enrollment)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errUnavailable
+		}
+		if err != nil {
+			return err
+		}
+		collected, err := q.ObligationCollected(ctx, locked.ID)
+		if err != nil {
+			return err
+		}
+		if collected || locked.AdmissionPaidAt.Valid {
+			return errCollected
+		}
+		if !eligible(en, r) || r.ID != locked.ReservationID || !r.PaymentDeadlineAt.Valid ||
+			!r.PaymentDeadlineAt.Time.Equal(locked.DeadlineAt.Time) {
+			return errUnavailable
+		}
+		if locked.DeadlineAt.Time.After(time.Now()) {
+			return errConflict
+		}
+		if s.cfg.Provider != "local_mock" && strings.TrimSpace(en.Phone.String) == "" {
+			return errUnavailable
+		}
+		openOrder, err := q.LatestPaymentOrder(ctx, locked.ID)
+		if err == nil && openOrder.State != "closed" {
+			flags, err := q.PaymentEvidenceFlags(ctx, openOrder.ID)
+			if err != nil {
+				return err
+			}
+			switch {
+			case flags.Collected:
+				return errCollected
+			case flags.Pending || openOrder.State == "active":
+				return errBusy
+			case openOrder.State == "review" || openOrder.State == "paid":
+				return errConflict
+			case openOrder.State == "creating":
+				if openOrder.ExpiresAt.Time.After(time.Now()) {
+					return errBusy
+				}
+				tag, err := tx.Exec(ctx,
+					`UPDATE pmrg.payment_orders SET state = 'closed', reconciled_at = now() WHERE id = $1 AND state = 'creating'`,
+					openOrder.ID,
+				)
+				if err = requireChange(tag.RowsAffected(), err); err != nil {
+					return err
+				}
+			default:
+				return errConflict
+			}
+		} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+
+		hours := locked.DurationHours
+		if durationHours != nil {
+			hours = *durationHours
+		} else if hours <= 0 && en.ReservationDurationHours.Valid {
+			hours = en.ReservationDurationHours.Int32
+		}
+		if hours < 1 || hours > maxReopenDurationHours {
+			return errInvalid
+		}
+
+		var updated db.PmrgPaymentObligation
+		err = tx.QueryRow(ctx, `
+			UPDATE pmrg.payment_obligations
+			SET deadline_at = statement_timestamp() + $2::int * interval '1 hour',
+				duration_hours = $2
+			WHERE id = $1 AND admission_paid_at IS NULL
+			RETURNING id, enrollment_id, reservation_id, fee_id, candidate_name, programme_name,
+			          base_amount_paise, gst_rate_bps, gst_amount_paise, amount_paise, currency,
+			          available_at, deadline_at, duration_hours, admission_paid_at, applied_attempt_id
+		`, locked.ID, hours).Scan(
+			&updated.ID, &updated.EnrollmentID, &updated.ReservationID, &updated.FeeID,
+			&updated.CandidateName, &updated.ProgrammeName, &updated.BaseAmountPaise,
+			&updated.GstRateBps, &updated.GstAmountPaise, &updated.AmountPaise,
+			&updated.Currency, &updated.AvailableAt, &updated.DeadlineAt,
+			&updated.DurationHours, &updated.AdmissionPaidAt, &updated.AppliedAttemptID,
+		)
+		if err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `
+			UPDATE pmrg.cohort_seat_reservations
+			SET payment_deadline_at = $2,
+				reservation_duration_hours_snapshot = $3
+			WHERE id = $1 AND status = 'reserved'
+		`, r.ID, updated.DeadlineAt, pgtype.Int4{Int32: hours, Valid: true})
+		if err = requireChange(tag.RowsAffected(), err); err != nil {
+			return err
+		}
+		if err := audit(ctx, q, a, "PAYMENT_WINDOW_REOPENED", "payment_obligation", updated.ID, map[string]any{
+			"previous_deadline_at": locked.DeadlineAt.Time,
+			"new_deadline_at":      updated.DeadlineAt.Time,
+			"duration_hours":       hours,
+			"reason":               reason,
+		}); err != nil {
+			return err
+		}
+		title, body := buildPaymentWindowNotification(en, updated, hours, s.cfg.ReturnURL, true)
+		dedupeKey := fmt.Sprintf("payment_reopened.%s.%d", uid(updated.ID), updated.DeadlineAt.Time.UnixNano())
+		return notifyWithKey(ctx, q, en.UserID, updated.ID, dedupeKey, "payment_reopened", title, body)
+	})
+	if err != nil {
+		return paymentView{}, err
+	}
+	return s.view(ctx, enrollment, pgtype.UUID{})
 }
 
 type checkout struct {

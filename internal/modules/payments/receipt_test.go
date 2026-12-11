@@ -120,4 +120,18 @@ func TestBuildPaymentActivatedNotification(t *testing.T) {
 			t.Fatalf("notification body missing %q\nbody:\n%s", want, body)
 		}
 	}
+
+	reopenTitle, reopenBody := buildPaymentWindowNotification(en, ob, 48, "https://www.pmrgsolution.com/payments", true)
+	if reopenTitle != "Payment Window Re-opened - Complete Your Admission Payment" {
+		t.Fatalf("unexpected reopen title: %q", reopenTitle)
+	}
+	for _, want := range []string{
+		"re-opened",
+		"48 hours window",
+		"Status: Payment Window Re-opened - Complete Payment on Dashboard",
+	} {
+		if !bytes.Contains([]byte(reopenBody), []byte(want)) {
+			t.Fatalf("reopen notification body missing %q\nbody:\n%s", want, reopenBody)
+		}
+	}
 }

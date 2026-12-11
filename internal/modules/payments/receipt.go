@@ -144,8 +144,8 @@ func buildReceiptPDF(d receiptData) ([]byte, error) {
 	)
 
 	// Top brand ribbon
-	fillRect(&pdf, 0, 0, pageW, 8, 10, 19, 42)      // #0A132A deep navy
-	fillRect(&pdf, 0, 8, pageW, 2.5, 0, 119, 230)   // #0077E6 brand blue
+	fillRect(&pdf, 0, 0, pageW, 8, 10, 19, 42)    // #0A132A deep navy
+	fillRect(&pdf, 0, 8, pageW, 2.5, 0, 119, 230) // #0077E6 brand blue
 
 	// Company logo
 	if len(companyLogoPNG) > 0 {

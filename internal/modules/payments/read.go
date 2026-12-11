@@ -3,6 +3,7 @@ package payments
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -19,6 +20,7 @@ type paymentView struct {
 	Reservation      string                               `json:"reservation"`
 	Status           string                               `json:"status"`
 	CanActivate      bool                                 `json:"can_activate"`
+	CanReopen        bool                                 `json:"can_reopen"`
 	Provider         string                               `json:"provider"`
 	Obligation       *db.PmrgPaymentObligation            `json:"obligation,omitempty"`
 	Order            *orderView                           `json:"order,omitempty"`
@@ -118,6 +120,13 @@ func (s *Service) view(ctx context.Context, enrollment, owner pgtype.UUID) (paym
 		v.Status = "verification_pending"
 	default:
 		v.Status = "payable"
+	}
+	if !owner.Valid && v.Status == "expired" && !pending && o.State != "review" && o.State != "paid" &&
+		s.provider != nil && (o.Provider == "" || o.State == "closed" || o.Provider == s.cfg.Provider) &&
+		en.Decision == "selected" && en.ReservationStatus == "reserved" && en.ReservationID == b.ReservationID &&
+		en.OnboardingStage == "selected" && (en.ApplicationStatus == "submitted" || en.ApplicationStatus == "under_review") &&
+		(s.cfg.Provider == "local_mock" || (en.Phone.Valid && strings.TrimSpace(en.Phone.String) != "")) {
+		v.CanReopen = true
 	}
 	return v, nil
 }
